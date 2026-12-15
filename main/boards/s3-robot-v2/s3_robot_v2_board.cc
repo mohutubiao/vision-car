@@ -2,10 +2,12 @@
 #include "codecs/es8388_audio_codec.h"
 #include "display/car_oled_display.h"   // C3 小车移植版：RoboEyes 表情 + 待机时钟（framebuffer 自绘）
 #include "application.h"
+#include "button.h"
 #include "config.h"
 #include "mcp_server.h"
 #include "esp32_camera.h"
 #include "motor_controller.h"   // C3 小车移植版：差速混控+软启动+多段动作序列
+#include "green_follow.h"
 #include "distance_guard.h"     // C3 小车移植版：VL53L0X 防撞保护（挂屏幕总线 0x29）
 #include "web_server/web_server.h"   // 网页配置桥接（MotorActionConfig）
 #include "settings.h"           // NVS：接线修正/动作时长/速度上限断电保持
@@ -15,6 +17,7 @@
 #include <esp_adc/adc_cali.h>
 #include <esp_adc/adc_cali_scheme.h>
 #include <esp_adc/adc_oneshot.h>
+#include <esp_attr.h>
 #include <esp_err.h>
 #include <esp_lcd_panel_io.h>
 #include <esp_lcd_panel_ops.h>
@@ -23,9 +26,13 @@
 #include <esp_log.h>
 #include <esp_netif.h>
 #include <esp_random.h>
+#include <esp_sleep.h>
+#include <esp_system.h>
 #include <esp_timer.h>
 #include <cJSON.h>
 #include <freertos/FreeRTOS.h>
+#include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
 #include <freertos/queue.h>
 #include <freertos/semphr.h>
 #include <freertos/task.h>
@@ -35,18 +42,32 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <memory>
+#include <mutex>
+#include <new>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include "driver/gpio.h"
+#include "font/fmt_txt/lv_font_fmt_txt.h"
 
 #define TAG "S3RobotV2Board"
 
 extern const uint8_t power_link_start[] asm("_binary_power_link_ogg_start");
 extern const uint8_t power_link_end[] asm("_binary_power_link_ogg_end");
+extern const char explore_ogg_start[] asm("_binary_explore_ogg_start");
+extern const char explore_ogg_end[] asm("_binary_explore_ogg_end");
 
 static constexpr uint32_t kOledI2cSpeedHz = 100 * 1000;
-// Sensor presence and operation on the corrected display bus are not validated.
-static constexpr bool kStartDistanceGuard = false;
+// Conservative policy from the existing single-cell curve; validate under actual load.
+static constexpr int kBatteryStartMv = 3500;
+static constexpr int kBatteryRecoverMv = 3700;
+static constexpr int kBatteryShutdownMv = 3300;
+static constexpr gpio_num_t kMotorPins[] = {
+    MOTOR_LF_GPIO, MOTOR_LB_GPIO, MOTOR_RF_GPIO, MOTOR_RB_GPIO};
+RTC_DATA_ATTR static bool battery_recovery_latched = false;
+// Confirmed GY530/VL53L0X shares OLED I2C1 (SDA47/SCL48), powered at 3.3 V.
+static constexpr bool kStartDistanceGuard = true;
 // GPIO11 belongs to the left motor; no RGB data pin is connected.
 static constexpr bool kEnableManualRgbLamp = false;
 static_assert(MANUAL_RGB_LAMP_GPIO == GPIO_NUM_NC, "RGB must not claim a motor pin");
@@ -57,12 +78,185 @@ static_assert(DISPLAY_SDA_PIN != MOTOR_LF_GPIO && DISPLAY_SDA_PIN != MOTOR_LB_GP
                   DISPLAY_SCL_PIN != MOTOR_RF_GPIO && DISPLAY_SCL_PIN != MOTOR_RB_GPIO,
               "OLED and motor pins must not overlap");
 
+static int EstimateBatteryPercent(int mv) {
+    // Approximate resting-voltage curve; charging and load affect the estimate.
+    static constexpr int volts[] = {3300, 3500, 3600, 3700, 3750, 3800,
+                                    3850, 3900, 4000, 4100, 4200};
+    static constexpr int levels[] = {0, 5, 10, 20, 30, 40, 50, 60, 75, 90, 100};
+    int pct = 0;
+    for (int i = 1; i < 11; ++i) {
+        if (mv >= volts[i]) {
+            pct = levels[i];
+        } else if (mv > volts[i - 1]) {
+            pct = levels[i - 1] +
+                  (mv - volts[i - 1]) * (levels[i] - levels[i - 1]) / (volts[i] - volts[i - 1]);
+            break;
+        } else {
+            break;
+        }
+    }
+    return pct;
+}
+
+extern const lv_font_t font_noto_sans_basic_14_1;
+
+// Constructor gate only: synchronous I2C, no display object, task or timer.
+class BatteryWaitPage {
+public:
+    ~BatteryWaitPage() { Close(); }
+
+    esp_err_t Close(i2c_master_bus_handle_t bus = nullptr) {
+        esp_err_t err = ESP_OK;
+        // A previous failed off attempt may have already released its handles.
+        if (!io_ && bus)
+            err = CreateIo(bus);
+        if (io_) {
+            err = esp_lcd_panel_io_tx_param(io_, 0xAE, nullptr, 0);
+            if (err != ESP_OK)
+                ESP_LOGW(TAG, "battery page off failed: %s", esp_err_to_name(err));
+        }
+        if (panel_)
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_del(panel_));
+        if (io_)
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_del(io_));
+        panel_ = nullptr;
+        io_ = nullptr;
+        visible_ = false;
+        return err;
+    }
+
+    bool Ready() const { return panel_ != nullptr; }
+
+    esp_err_t Initialize(i2c_master_bus_handle_t bus) {
+        if (!bus)
+            return ESP_ERR_INVALID_STATE;
+        if (!frame_)
+            frame_.reset(new (std::nothrow) uint8_t[DISPLAY_WIDTH * DISPLAY_HEIGHT / 8]);
+        if (!frame_)
+            return ESP_ERR_NO_MEM;
+        esp_err_t err = CreateIo(bus);
+        esp_lcd_panel_ssd1306_config_t ssd1306_config = {
+            .height = static_cast<uint8_t>(DISPLAY_HEIGHT),
+        };
+        esp_lcd_panel_dev_config_t panel_config = {};
+        panel_config.reset_gpio_num = GPIO_NUM_NC;
+        panel_config.bits_per_pixel = 1;
+        panel_config.vendor_config = &ssd1306_config;
+        if (err == ESP_OK)
+            err = esp_lcd_new_panel_ssd1306(io_, &panel_config, &panel_);
+        // No reset wire: panel reset is a no-op; this is command reinitialization only.
+        if (err == ESP_OK)
+            err = esp_lcd_panel_reset(panel_);
+        if (err == ESP_OK)
+            err = esp_lcd_panel_init(panel_);
+        if (err == ESP_OK)
+            err = esp_lcd_panel_invert_color(panel_, false);
+        if (err == ESP_OK)
+            err = esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        const uint8_t contrast = 0x08;
+        if (err == ESP_OK)
+            err = esp_lcd_panel_io_tx_param(io_, 0x81, &contrast, 1);
+        if (err != ESP_OK)
+            Close();
+        return err;
+    }
+
+    esp_err_t Draw(bool valid, int battery_mv) {
+        memset(frame_.get(), 0, DISPLAY_WIDTH * DISPLAY_HEIGHT / 8);
+        Text(0, 0, valid ? U"USB已连接" : U"USB --");
+        char line[32];
+        if (valid) {
+            snprintf(line, sizeof(line), "~%d%%", EstimateBatteryPercent(battery_mv));
+            Text(0, 16, U"电量");
+            Ascii(32, 16, line);
+            snprintf(line, sizeof(line), "%d.%03d V", battery_mv / 1000, battery_mv % 1000);
+            Ascii(0, 32, line);
+        } else {
+            Text(0, 16, U"电量 --");
+            Ascii(0, 32, "-- V");
+        }
+        Text(0, 48, valid && battery_mv < kBatteryStartMv ? U"低电量 等待充电" : U"等待电源");
+        esp_err_t err =
+            esp_lcd_panel_draw_bitmap(panel_, 0, 0, DISPLAY_WIDTH, DISPLAY_HEIGHT, frame_.get());
+        // Reveal only a complete frame. The I2C backend is synchronous (500ms timeout).
+        if (err == ESP_OK && !visible_) {
+            err = esp_lcd_panel_disp_on_off(panel_, true);
+            visible_ = err == ESP_OK;
+        }
+        return err;
+    }
+
+private:
+    esp_lcd_panel_io_handle_t io_ = nullptr;
+    esp_lcd_panel_handle_t panel_ = nullptr;
+    std::unique_ptr<uint8_t[]> frame_;
+    bool visible_ = false;
+
+    esp_err_t CreateIo(i2c_master_bus_handle_t bus) {
+        esp_lcd_panel_io_i2c_config_t io_config = {};
+        io_config.dev_addr = 0x3C;
+        io_config.scl_speed_hz = kOledI2cSpeedHz;
+        io_config.control_phase_bytes = 1;
+        io_config.dc_bit_offset = 6;
+        io_config.lcd_cmd_bits = 8;
+        io_config.lcd_param_bits = 8;
+        return esp_lcd_new_panel_io_i2c(bus, &io_config, &io_);
+    }
+
+    int Glyph(int x, int y, uint32_t codepoint) {
+        lv_font_glyph_dsc_t glyph = {};
+        // Descriptor lookup needs no LVGL draw buffers; never call its bitmap conversion API.
+        if (!lv_font_get_glyph_dsc_fmt_txt(&font_noto_sans_basic_14_1, &glyph, codepoint, 0))
+            return 8;
+        const auto* font = static_cast<const lv_font_fmt_txt_dsc_t*>(font_noto_sans_basic_14_1.dsc);
+        if (font->bpp != 1 || font->bitmap_format != 0 || font->stride != 0)
+            return glyph.adv_w;
+        const uint8_t* bitmap = font->glyph_bitmap + font->glyph_dsc[glyph.gid.index].bitmap_index;
+        const int top = y + font_noto_sans_basic_14_1.line_height -
+                        font_noto_sans_basic_14_1.base_line - glyph.box_h - glyph.ofs_y;
+        for (int row = 0; row < glyph.box_h; ++row) {
+            for (int col = 0; col < glyph.box_w; ++col) {
+                const int bit = row * glyph.box_w + col;
+                const int px = x + glyph.ofs_x + col, py = top + row;
+                if (px >= 0 && px < DISPLAY_WIDTH && py >= 0 && py < DISPLAY_HEIGHT &&
+                    (bitmap[bit / 8] & (0x80 >> (bit % 8)))) {
+                    frame_[(py / 8) * DISPLAY_WIDTH + px] |= 1U << (py % 8);
+                }
+            }
+        }
+        return glyph.adv_w;
+    }
+
+    void Text(int x, int y, const char32_t* text) {
+        while (*text && x < DISPLAY_WIDTH)
+            x += Glyph(x, y, *text++);
+    }
+
+    void Ascii(int x, int y, const char* text) {
+        while (*text && x < DISPLAY_WIDTH)
+            x += Glyph(x, y, static_cast<uint8_t>(*text++));
+    }
+};
+
 // 动作联动函数（定义在文件末尾，InitializeTools 会调用）
 extern "C" void HandleMotorActionForEmotion(const char* emotion);
 extern "C" void HandleMotorActionForDanceFor(uint8_t speed, uint32_t duration_ms);
 // 忙窗口：外部指令执行期间让服务端下发的「表情装饰动作」让位（C3 同款）
 extern "C" void MarkMotorBusyForApp(uint32_t duration_ms);
+extern "C" void StopBoardGreenFollow();
+extern "C" const char* GetBoardGreenFollowState();
+static void ReconcileGreenFollow();
 static void RestoreMotorConfig(Motor2WD* motor);   // NVS 配置恢复（文件末尾定义，构造函数调用）
+namespace {
+extern std::atomic<bool> green_follow_start_pending;
+extern std::atomic<bool> green_follow_start_accepted;
+extern std::atomic<bool> green_follow_requested_observe;
+extern std::atomic<uint32_t> green_follow_request_generation;
+extern std::mutex green_follow_request_mutex;
+bool GreenFollowSafetyCheck();
+bool PrepareAndStartGreenFollow(uint32_t duration_ms, bool observe_only,
+                                uint32_t expected_generation = 0);
+}
 
 class ManualRgbLamp {
 public:
@@ -282,6 +476,7 @@ public:
     // true = 已在执行（含延长已有任务）；false = 任务创建失败
     bool Start(Motor2WD* motor, uint32_t duration_ms, int speed_pct) {
         if (motor == nullptr) return false;
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
         motor_ = motor;
         if (speed_pct < 20) speed_pct = 20;
         if (speed_pct > 100) speed_pct = 100;
@@ -290,10 +485,10 @@ public:
         start_ms_ = now;
         end_ms_ = now + (int64_t)duration_ms;
         if (running_) {
-            // ⚠️ 必须撤销可能还挂着的停止请求：Stop() 只置标志，任务真正退出前
-            //   running_ 仍是 true。这个窗口里再 Start() 的话，任务醒来会立刻退出
-            //   —— 用户看到"说探索，车不动"。
+            // Stop brakes immediately, but the worker may still be exiting.
+            // Cancel its pending stop when reusing that worker for a new start.
             stop_req_ = false;
+            StartMusic();
             ESP_LOGI(TAG, "explore: 已延长到 %u 秒", (unsigned)(duration_ms / 1000));
             return true;
         }
@@ -305,19 +500,24 @@ public:
             ESP_LOGE(TAG, "explore: task create failed");
             return false;
         }
+        StartMusic();
         ESP_LOGI(TAG, "explore: 开始 %u 秒, 速度 %d%%", (unsigned)(duration_ms / 1000), speed_pct);
         return true;
     }
 
-    void Stop() {
-        if (!running_) return;
+    void Stop(bool update_music = true) {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        if (!running_ || stop_req_) return;
         stop_req_ = true;
+        if (motor_ != nullptr) motor_->ApplyStop();
+        if (update_music) Application::GetInstance().SetExplorationMusic({});
         ESP_LOGI(TAG, "explore: 收到停止请求");
     }
 
     bool running() const { return running_; }
 
     std::string StatusJson() const {
+        std::lock_guard<std::mutex> lock(lifecycle_mutex_);
         char buf[160];
         int64_t now = esp_timer_get_time() / 1000;
         long left = (running_ && (int64_t)end_ms_ > now) ? (long)(((int64_t)end_ms_ - now) / 1000) : 0;
@@ -327,11 +527,13 @@ public:
     }
 
 private:
+    static void StartMusic() {
+        Application::GetInstance().SetExplorationMusic(
+            std::string_view(explore_ogg_start, explore_ogg_end - explore_ogg_start));
+    }
+
     static void Entry(void* arg) {
-        auto* self = static_cast<ExploreRunner*>(arg);
-        self->Loop();
-        // 自删前先置空句柄：vTaskDelete 后 task_ 就是悬空指针
-        self->task_ = nullptr;
+        static_cast<ExploreRunner*>(arg)->Loop();
         vTaskDelete(nullptr);
     }
 
@@ -347,9 +549,10 @@ private:
         int64_t steer_until = 0;
 
         for (;;) {
-            while (!stop_req_) {
+            while (true) {
+                std::unique_lock<std::mutex> lock(lifecycle_mutex_);
                 int64_t now = esp_timer_get_time() / 1000;
-                if (now >= end_ms_) break;
+                if (stop_req_ || now >= end_ms_) break;
 
                 if (guard.danger()) {
                     if (!was_danger) {
@@ -361,8 +564,10 @@ private:
                             int back = speed_pct_ * 3 / 5;
                             if (back < 50) back = 50;
                             motor_->Drive(0, -back);
+                            lock.unlock();
                             vTaskDelay(pdMS_TO_TICKS(250));
-                            if (stop_req_) break;   // 这 250ms 里用户可能按了停车
+                            lock.lock();
+                            if (stop_req_ || esp_timer_get_time() / 1000 >= end_ms_) break;   // 这 250ms 里用户可能按了停车
                             now = esp_timer_get_time() / 1000;
                         }
                     }
@@ -402,27 +607,35 @@ private:
                     motor_->Drive(steer, speed);   // 持续前进（靠下一条指令/停止收尾）
                 }
                 // 25ms = 避障反应上限，配合传感器 30Hz 已经到极限
+                lock.unlock();
                 vTaskDelay(pdMS_TO_TICKS(25));
             }
 
-            // 退出前再确认：这期间 Start() 可能撤销了 stop_req_ 或延长了 end_ms_
+            // Serialize expiry with Start/Stop and their FIFO music updates. Stop has
+            // already stopped the motor; do not stop a manual command that took over.
+            std::lock_guard<std::mutex> lock(lifecycle_mutex_);
             int64_t now = esp_timer_get_time() / 1000;
-            if (stop_req_ || now >= end_ms_) break;
+            if (!stop_req_ && now < end_ms_) continue;
+            if (!stop_req_) {
+                if (motor_ != nullptr) motor_->ApplyStop();
+                Application::GetInstance().SetExplorationMusic({});
+            }
+            task_ = nullptr;
+            running_ = false;
+            ESP_LOGI(TAG, "explore: 结束");
+            return;
         }
-
-        if (motor_ != nullptr) motor_->ApplyStop();
-        running_ = false;
-        ESP_LOGI(TAG, "explore: 结束");
     }
 
+    mutable std::mutex lifecycle_mutex_;
     Motor2WD* motor_ = nullptr;
     TaskHandle_t task_ = nullptr;
-    volatile bool running_ = false;
-    volatile bool stop_req_ = false;
-    // ⚠️ 必须 64 位：32 位会在开机 49.7 天后回绕 → 一启动就退出
-    volatile int64_t start_ms_ = 0;
-    volatile int64_t end_ms_ = 0;
-    volatile int speed_pct_ = 100;   // 默认 100 = 完全交给网页速度滑条
+    std::atomic<bool> running_{false};
+    bool stop_req_ = false;
+    // 64-bit timestamps are read and written under lifecycle_mutex_.
+    int64_t start_ms_ = 0;
+    int64_t end_ms_ = 0;
+    int speed_pct_ = 100;   // 默认 100 = 完全交给网页速度滑条
 };
 
 // ───────────────────────────────────────────────────────────────────
@@ -539,7 +752,7 @@ private:
         const bool new_session = session != active_session_;
         const bool allowed = speaking_.load() && !performance_.load() &&
                              motor_->ExplicitStopGeneration() == stop_baseline_.load();
-        const bool busy = ExploreRunner::Instance().running() || motor_->SequenceRunning() ||
+        const bool busy = GreenFollow::Instance().running() || ExploreRunner::Instance().running() || motor_->SequenceRunning() ||
                           Application::GetInstance().IsExternalMotorBusy() ||
                           DistanceGuard::Instance().danger();
 
@@ -612,6 +825,7 @@ extern "C" void OnRobotAutoEmotion(const char* emotion) {
 }
 
 extern "C" void OnRobotPerformanceMode(bool active) {
+    if (active) StopBoardGreenFollow();
     SpeechMotion::Instance().SetPerformance(active);
 }
 
@@ -625,6 +839,50 @@ private:
     Motor2WD* motor_ = nullptr;
     Esp32Camera* camera_ = nullptr;
     esp_timer_handle_t stop_timer_ = nullptr;
+    Button* exploration_stop_button_ = nullptr;
+    esp_timer_handle_t idle_power_timer_ = nullptr;
+    std::atomic<bool> idle_power_check_queued_{false};
+    int64_t idle_since_ms_ = -1;  // Main application task only.
+
+    void CheckIdlePowerSave() {
+        auto& app = Application::GetInstance();
+        ReconcileGreenFollow();  // Expiry/takeover must also release Application's audio block.
+        const bool idle = app.CanEnterIdlePowerSave() && !GreenFollow::Instance().running() &&
+                          !ExploreRunner::Instance().running() && !motor_->IsMoving() && !motor_->SequenceRunning() &&
+                          !battery_shutdown_pending_.load();
+        const int64_t now_ms = esp_timer_get_time() / 1000;
+        if (!idle)
+            idle_since_ms_ = -1;
+        else if (idle_since_ms_ < 0)
+            idle_since_ms_ = now_ms;
+        if (car_oled_ready_) {
+            const bool save = idle && now_ms - idle_since_ms_ >= 180000;
+            if (!static_cast<CarOledDisplay*>(display_)->SetIdlePowerSave(save)) {
+                // Critical UI or a failed panel transition must get a fresh idle interval.
+                idle_since_ms_ = -1;
+            }
+        }
+    }
+
+    void StartIdlePowerSave() {
+        esp_timer_create_args_t args = {};
+        args.callback = [](void* arg) {
+            auto* self = static_cast<S3RobotV2Board*>(arg);
+            if (self->idle_power_check_queued_.exchange(true))
+                return;
+            // CanEnterSleepMode reads protocol state owned by the application task.
+            Application::GetInstance().Schedule([self]() {
+                self->CheckIdlePowerSave();
+                self->idle_power_check_queued_.store(false);
+            });
+        };
+        args.arg = this;
+        args.name = "robot_idle_power";
+        args.skip_unhandled_events = true;
+        ESP_ERROR_CHECK(esp_timer_create(&args, &idle_power_timer_));
+        ESP_ERROR_CHECK(esp_timer_start_periodic(idle_power_timer_, 1000000));
+        ESP_LOGI(TAG, "idle power save: OLED off after 180s; voice, Wi-Fi and safety stay active");
+    }
 
     // ── 电量检测（原理图：IO3=电池电压 1/2 分压，IO4=USB VBUS 1/2 分压）──
     adc_oneshot_unit_handle_t battery_adc_ = nullptr;
@@ -634,130 +892,91 @@ private:
     std::atomic<bool> battery_charging_{false};
     int battery_filtered_mv_ = 0;
     int64_t battery_log_ms_ = -30000;
+    int64_t battery_fault_log_ms_ = -30000;
+    std::recursive_mutex battery_sample_mutex_;  // Timer sample + policy publication are one transaction.
+    std::atomic<int> usb_valid_count_{0};
+    std::atomic<int> low_battery_count_{0};
+    std::atomic<bool> battery_shutdown_pending_{false};
+    std::atomic<bool> battery_shutdown_queued_{false};
+    bool car_oled_ready_ = false;
+    std::atomic<int> oled_recovery_attempts_{0};
+    std::atomic<bool> oled_recovery_queued_{false};
 
-    // ── 音量+/- 按键（IO9 ADC 分压，两键共用一个 IO）─────────────────
-    //   硬件（接口说明）：音量加减共用一个接口，按下时电压不一样。
-    //   没有分压电阻值 → 自适应标定：
-    //     · 上电采静息电压（无按下）
-    //     · 按下后电压显著偏离静息 → 与已学档位比对（±250mV 内 = 同档）
-    //     · 新档位按首次出现顺序学为「音量+」「音量-」，存 NVS 断电保持
-    //   用户操作：先按"+"再按"-"各一次完成标定，之后永久生效。
-    TaskHandle_t volkey_task_ = nullptr;
-    float volkey_rest_mv_ = 3300;
-    int volkey_learned_[2] = {0, 0};       // 0=未学；槽 0 → 音量+，槽 1 → 音量-
-    volatile bool volkey_pressed_ = false;
+    struct BatterySample {
+        int battery_mv;
+        int usb_mv;
+    };
 
-    void InitializeVolumeKeys() {
-        if (battery_adc_ == nullptr) return;
-        adc_oneshot_chan_cfg_t ch_cfg = {
-            .atten = ADC_ATTEN_DB_12,
-            .bitwidth = ADC_BITWIDTH_DEFAULT,
-        };
-        adc_oneshot_config_channel(battery_adc_, ADC_CHANNEL_8, &ch_cfg);   // IO9
-        Settings s("volkeys", true);
-        volkey_learned_[0] = s.GetInt("k1", 0);
-        volkey_learned_[1] = s.GetInt("k2", 0);
-        xTaskCreate([](void* arg) {
-            static_cast<S3RobotV2Board*>(arg)->VolumeKeyLoop();
-        }, "volkey", 3072, this, 3, &volkey_task_);
-    }
+    std::atomic<bool> conversation_key_queued_{false};
 
-    int VolkeyReadMv() {
+    int ReadConversationKeyMv() {
+        std::lock_guard<std::recursive_mutex> lock(battery_sample_mutex_);
         int raw = 0, mv = 0;
-        if (adc_oneshot_read(battery_adc_, ADC_CHANNEL_8, &raw) != ESP_OK) return -1;
-        if (battery_cali_) {
-            adc_cali_raw_to_voltage(battery_cali_, raw, &mv);
-        } else {
-            mv = raw;
-        }
+        if (adc_oneshot_read(battery_adc_, CHAT_KEY_ADC_CHANNEL, &raw) != ESP_OK ||
+            adc_cali_raw_to_voltage(battery_cali_, raw, &mv) != ESP_OK) return -1;
         return mv;
     }
 
-    void VolumeKeyLoop() {
-        // 静息电压：开机前 500ms 采样平均（此期间别碰音量键）
-        int acc = 0, n = 0;
-        for (int i = 0; i < 25; i++) {
-            int mv = VolkeyReadMv();
-            if (mv >= 0) { acc += mv; n++; }
-            vTaskDelay(pdMS_TO_TICKS(20));
-        }
-        if (n > 0) volkey_rest_mv_ = acc / (float)n;
-        ESP_LOGI(TAG, "volkey: rest=%dmV learned=[%d,%d]%s",
-                 (int)volkey_rest_mv_, volkey_learned_[0], volkey_learned_[1],
-                 (volkey_learned_[0] && volkey_learned_[1]) ? " (calibrated)" : " (press VOL+ then VOL-)");
+    void QueueConversationKey() {
+        auto& app = Application::GetInstance();
+        const auto state = app.GetDeviceState();
+        if ((state != kDeviceStateIdle && state != kDeviceStateSpeaking &&
+             state != kDeviceStateConnecting && state != kDeviceStateListening) ||
+            app.IsPerformanceMode() || battery_shutdown_pending_.load() ||
+            conversation_key_queued_.exchange(true)) return;
+        app.Schedule([this, state]() {
+            auto& app = Application::GetInstance();
+            if (!battery_shutdown_pending_.load()) {
+                app.HandleConversationKey(state);
+            }
+            conversation_key_queued_.store(false);
+        });
+    }
 
-        int stable_mv = 0, stable_cnt = 0;
-        int64_t last_diag_ms = 0;
+    void ConversationKeyLoop() {
+        bool armed = false;  // A key held through boot must first be released.
+        unsigned consecutive = 0;
         while (true) {
-            int mv = VolkeyReadMv();
-            if (mv >= 0) {
-                // 诊断：电压偏离静息 >100mV 就打印（限频 200ms）——
-                //   文档没给分压值，靠这个日志实测每个键的 AD 值（读数自己标定）。
-                //   如果按键怎么按这行都不打 → 键根本没接到 IO9（接线问题）。
-                int64_t now_ms = esp_timer_get_time() / 1000;
-                if (fabsf(mv - volkey_rest_mv_) > 100.0f && now_ms - last_diag_ms > 200) {
-                    ESP_LOGW(TAG, "volkey diag: IO9=%dmV rest=%dmV", mv, (int)volkey_rest_mv_);
-                    last_diag_ms = now_ms;
+            const int mv = ReadConversationKeyMv();
+            const bool pressed = (mv >= 0 && mv <= CHAT_KEY_LOW_MAX_MV) ||
+                                 (mv >= CHAT_KEY_HIGH_MIN_MV && mv <= CHAT_KEY_HIGH_MAX_MV);
+            const bool released = mv > CHAT_KEY_HIGH_MAX_MV;
+            if (armed ? pressed : released) {
+                if (++consecutive == 4) {
+                    consecutive = 0;
+                    armed = !armed;
+                    if (!armed) QueueConversationKey();
                 }
-                // 静息值慢速跟随（只在没有按下时更新，防漂移误判）
-                if (!volkey_pressed_) {
-                    volkey_rest_mv_ = volkey_rest_mv_ * 0.95f + mv * 0.05f;
-                }
-                bool down = fabsf(mv - volkey_rest_mv_) > 300.0f;
-                if (down) {
-                    // 防抖：连续 3 次（60ms）读数彼此接近才认
-                    if (stable_cnt == 0 || fabsf(mv - stable_mv) < 250.0f) {
-                        stable_mv = (stable_cnt == 0) ? mv : (stable_mv + mv) / 2;
-                        stable_cnt++;
-                    } else {
-                        stable_mv = mv; stable_cnt = 1;
-                    }
-                    if (stable_cnt >= 3 && !volkey_pressed_) {
-                        volkey_pressed_ = true;
-                        OnVolumeKey(stable_mv);
-                    }
-                } else {
-                    volkey_pressed_ = false;
-                    stable_cnt = 0; stable_mv = 0;
-                }
+            } else {
+                consecutive = 0;  // Unknown/error breaks the run without changing the latch.
             }
             vTaskDelay(pdMS_TO_TICKS(20));
         }
     }
 
-    void OnVolumeKey(int mv) {
-        int slot = -1;
-        bool plus = true;
-        if (volkey_learned_[0] && fabsf(mv - volkey_learned_[0]) < 250.0f) {
-            slot = 0; plus = true;
-        } else if (volkey_learned_[1] && fabsf(mv - volkey_learned_[1]) < 250.0f) {
-            slot = 1; plus = false;
-        } else {
-            // 未知电压 → 学为第一个空槽（先学的槽 0 = 音量+，后学的槽 1 = 音量-）
-            if (!volkey_learned_[0]) {
-                volkey_learned_[0] = mv; plus = true; slot = 0;
-            } else if (!volkey_learned_[1]) {
-                volkey_learned_[1] = mv; plus = false; slot = 1;
-            } else {
-                ESP_LOGW(TAG, "volkey: unknown voltage %dmV", mv);
-                return;
-            }
-            // ⚠️ 第二个参数必须是 true，false 时 SetInt 被静默丢弃 → 断电即丢
-            Settings s("volkeys", true);
-            s.SetInt(slot == 0 ? "k1" : "k2", mv);
-            ESP_LOGI(TAG, "volkey calibrated: %s = %dmV%s",
-                     plus ? "VOL+" : "VOL-", mv,
-                     (!volkey_learned_[0] || !volkey_learned_[1]) ? " (learn one more key)" : "");
+    void InitializeConversationKey() {
+        if (!battery_adc_ || !battery_cali_) {
+            ESP_LOGW(TAG, "GPIO9 key disabled: calibrated ADC1 unavailable");
+            return;
         }
-        auto codec = GetAudioCodec();
-        int v = codec->output_volume() + (plus ? 10 : -10);
-        if (v < 0) v = 0;
-        if (v > 100) v = 100;
-        codec->SetOutputVolume(v);
-        ESP_LOGI(TAG, "volume %s -> %d%%", plus ? "+" : "-", v);
+        adc_oneshot_chan_cfg_t cfg = {
+            .atten = ADC_ATTEN_DB_12,
+            .bitwidth = ADC_BITWIDTH_DEFAULT,
+        };
+        const auto err = adc_oneshot_config_channel(battery_adc_, CHAT_KEY_ADC_CHANNEL, &cfg);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "GPIO9 key setup failed: %s", esp_err_to_name(err));
+            return;
+        }
+        if (xTaskCreatePinnedToCoreWithCaps([](void* arg) {
+                static_cast<S3RobotV2Board*>(arg)->ConversationKeyLoop();
+            }, "chat_key", 3072, this, 3, nullptr, tskNO_AFFINITY,
+                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            ESP_LOGW(TAG, "GPIO9 key task creation failed");
+        }
     }
 
-    void InitializeBattery() {
+    void InitializeBatteryAdc() {
         adc_oneshot_unit_init_cfg_t init_cfg = {
             .unit_id = ADC_UNIT_1,
             .ulp_mode = ADC_ULP_MODE_DISABLE,
@@ -770,8 +989,13 @@ private:
             .atten = ADC_ATTEN_DB_12,
             .bitwidth = ADC_BITWIDTH_DEFAULT,
         };
-        ESP_ERROR_CHECK(adc_oneshot_config_channel(battery_adc_, ADC_CHANNEL_2, &ch_cfg));  // IO3
-        ESP_ERROR_CHECK(adc_oneshot_config_channel(battery_adc_, ADC_CHANNEL_3, &ch_cfg));  // IO4
+        esp_err_t err = adc_oneshot_config_channel(battery_adc_, ADC_CHANNEL_2, &ch_cfg);  // IO3
+        if (err == ESP_OK)
+            err = adc_oneshot_config_channel(battery_adc_, ADC_CHANNEL_3, &ch_cfg);  // IO4
+        if (err != ESP_OK) {
+            ESP_LOGE(TAG, "battery ADC channel config failed: %s; startup held", esp_err_to_name(err));
+            return;
+        }
         // 曲线拟合校准（S3 支持）：raw → mV
         adc_cali_curve_fitting_config_t cali_cfg = {
             .unit_id = ADC_UNIT_1,
@@ -784,6 +1008,9 @@ private:
             return;
         }
 
+    }
+
+    void StartBatteryMonitor() {
         esp_timer_create_args_t timer_args = {
             .callback = [](void* arg) { static_cast<S3RobotV2Board*>(arg)->ReadBattery(); },
             .arg = this,
@@ -796,49 +1023,239 @@ private:
         ESP_LOGI(TAG, "battery monitor started (IO3=bat IO4=chg)");
     }
 
-    void ReadBattery() {
-        if (!battery_adc_ || !battery_cali_)
-            return;
+    bool SampleBattery(BatterySample& sample) {
+        std::lock_guard<std::recursive_mutex> lock(battery_sample_mutex_);
+        esp_err_t err = battery_adc_ && battery_cali_ ? ESP_OK : ESP_ERR_INVALID_STATE;
         int sum_b = 0, sum_c = 0;
-        for (int i = 0; i < 8; ++i) {
+        for (int i = 0; i < 8 && err == ESP_OK; ++i) {
             int raw_b = 0, raw_c = 0, mv_b = 0, mv_c = 0;
-            if (adc_oneshot_read(battery_adc_, ADC_CHANNEL_2, &raw_b) != ESP_OK ||
-                adc_oneshot_read(battery_adc_, ADC_CHANNEL_3, &raw_c) != ESP_OK ||
-                adc_cali_raw_to_voltage(battery_cali_, raw_b, &mv_b) != ESP_OK ||
-                adc_cali_raw_to_voltage(battery_cali_, raw_c, &mv_c) != ESP_OK)
-                return;
+            err = adc_oneshot_read(battery_adc_, ADC_CHANNEL_2, &raw_b);
+            if (err == ESP_OK) err = adc_oneshot_read(battery_adc_, ADC_CHANNEL_3, &raw_c);
+            if (err == ESP_OK) err = adc_cali_raw_to_voltage(battery_cali_, raw_b, &mv_b);
+            if (err == ESP_OK) err = adc_cali_raw_to_voltage(battery_cali_, raw_c, &mv_c);
             sum_b += mv_b;
             sum_c += mv_c;
         }
-        // Both inputs use the board's 100K:100K divider. USB presence does not
-        // distinguish active charging from a full battery on external power.
-        const int bat_mv = sum_b * 2 / 8;
-        const int usb_mv = sum_c * 2 / 8;
+        if (err != ESP_OK) {
+            battery_pct_.store(-1);
+            battery_charging_.store(false);
+            usb_valid_count_.store(0);
+            low_battery_count_.store(0);
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            if (now_ms - battery_fault_log_ms_ >= 30000) {
+                battery_fault_log_ms_ = now_ms;
+                ESP_LOGE(TAG, "battery ADC invalid: %s; voltage unknown, protection cannot be verified",
+                         esp_err_to_name(err));
+            }
+            return false;
+        }
+        // Both confirmed inputs use 100K:100K dividers, calibrated ADC only.
+        sample = {sum_b * 2 / 8, sum_c * 2 / 8};
+        return true;
+    }
+
+    bool HoldMotorPads() {
+        for (gpio_num_t pin : kMotorPins) {
+            const esp_err_t err = gpio_hold_en(pin);
+            if (err != ESP_OK) {
+                ESP_LOGE(TAG, "motor GPIO%d hold failed: %s", pin, esp_err_to_name(err));
+                ReleaseMotorPads();
+                return false;
+            }
+        }
+        return true;
+    }
+
+    void ReleaseMotorPads() {
+        // InitPWM has already programmed zero duty before releasing retained pads.
+        gpio_deep_sleep_hold_dis();
+        for (gpio_num_t pin : kMotorPins)
+            ESP_ERROR_CHECK_WITHOUT_ABORT(gpio_hold_dis(pin));
+    }
+
+    void WaitForBatteryAdmission() {
+        BatterySample sample{};
+        bool valid = SampleBattery(sample);
+        if (valid && sample.battery_mv < kBatteryStartMv)
+            battery_recovery_latched = true;
+        if (valid && !battery_recovery_latched && sample.battery_mv >= kBatteryStartMv &&
+            sample.usb_mv <= 4000)
+            return;
+
+        ESP_LOGW(TAG, "low-power enter: battery=%dmV USB=%dmV valid=%d recovery=%d; "
+                      "waiting for stable USB + battery >=3500mV or battery >=3700mV",
+                 sample.battery_mv, sample.usb_mv, valid, battery_recovery_latched);
+        // Shut down any retained OLED image; no renderer or sensor exists in this gate.
+        InitializeOledDisplay(false);
+        ESP_LOGI(TAG, "battery gate: OLED standby prepared");
+        BatteryWaitPage page;
+        int usb_stable = 0, battery_stable = 0, display_usb_stable = 0;
+        int page_failures = 0;
+        int64_t next_page_ms = 0;
+        bool reset_page_bus = false;
+        bool page_off_pending = true;  // Also retry a retained image's initial DISPLAY_OFF.
+        bool usb = false;
+        for (;;) {
+            if (valid) {
+                usb = sample.usb_mv > (usb ? 3500 : 4000);
+                usb_stable = usb && sample.battery_mv >= kBatteryStartMv ? usb_stable + 1 : 0;
+                battery_stable =
+                    !usb && sample.battery_mv >= kBatteryRecoverMv ? battery_stable + 1 : 0;
+                if (usb_stable >= 3 || battery_stable >= 3) {
+                    battery_recovery_latched = false;
+                    battery_charging_.store(usb);
+                    ESP_LOGI(TAG,
+                             "low-power recovery: battery=%dmV USB=%dmV; full OLED/startup init",
+                             sample.battery_mv, sample.usb_mv);
+                    return;
+                }
+                if (sample.battery_mv < kBatteryStartMv)
+                    battery_recovery_latched = true;
+            } else {
+                usb_stable = battery_stable = 0;
+                usb = false;
+            }
+            // Display eligibility is independent of the full-start battery threshold.
+            // Invalid ADC data requests off instead of retaining stale readings.
+            const bool show_page = valid && usb;
+            if (!show_page) {
+                if (display_usb_stable > 0) {
+                    page_off_pending = true;
+                    page_failures = 0;
+                    next_page_ms = 0;  // First unplug/fault off attempt is immediate.
+                }
+                display_usb_stable = 0;
+            } else if (display_usb_stable < 3) {
+                ++display_usb_stable;
+            }
+            const int64_t now_ms = esp_timer_get_time() / 1000;
+            if ((show_page ? display_usb_stable >= 3 : page_off_pending) &&
+                now_ms >= next_page_ms) {
+                if (!display_i2c_bus_)
+                    InitializeOledDisplay(false);
+                esp_err_t err = display_i2c_bus_ ? ESP_OK : ESP_ERR_INVALID_STATE;
+                // Only this constructor owns I2C1 now. Never reset it in runtime recovery.
+                if (err == ESP_OK && reset_page_bus) {
+                    err = i2c_master_bus_reset(display_i2c_bus_);
+                    reset_page_bus = err != ESP_OK;
+                }
+                if (show_page) {
+                    if (err == ESP_OK && !page.Ready())
+                        err = page.Initialize(display_i2c_bus_);
+                    if (err == ESP_OK)
+                        err = page.Draw(valid, sample.battery_mv);
+                    page_off_pending = true;
+                } else if (err == ESP_OK) {
+                    err = page.Close(display_i2c_bus_);
+                    page_off_pending = err != ESP_OK;
+                }
+                if (err != ESP_OK) {
+                    page.Close();
+                    reset_page_bus = true;
+                    if (page_failures < 3)
+                        ++page_failures;
+                    ESP_LOGW(TAG, "battery page %s failed: %s; retry in %ds",
+                             show_page ? "update" : "off", esp_err_to_name(err),
+                             page_failures >= 3 ? 10 : 2);
+                } else {
+                    page_failures = 0;
+                }
+                // One bounded attempt per wake, including off retries. Retain pending-off
+                // independently of the handles so a transient NACK cannot leave a lit page.
+                next_page_ms = esp_timer_get_time() / 1000 + (page_failures >= 3 ? 10000 : 2000);
+            }
+            // Keep native USB and its console clocked while external power is present.
+            // Battery-only waits hold zero-duty motor pads while LEDC's clock is stopped.
+            if (valid && usb) {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            } else if (HoldMotorPads()) {
+                esp_err_t err = esp_sleep_enable_timer_wakeup(500000);
+                if (err == ESP_OK) err = esp_light_sleep_start();
+                ReleaseMotorPads();
+                if (err != ESP_OK) {
+                    ESP_LOGW(TAG, "battery wait sleep failed: %s", esp_err_to_name(err));
+                    vTaskDelay(pdMS_TO_TICKS(500));
+                } else {
+                    vTaskDelay(1);  // Let idle/watchdog and USB tasks run between sleep cycles.
+                }
+            } else {
+                vTaskDelay(pdMS_TO_TICKS(500));
+            }
+            valid = SampleBattery(sample);
+        }
+    }
+
+    void ShutdownForLowBattery() {
+        std::lock_guard<std::recursive_mutex> lock(battery_sample_mutex_);
+        BatterySample sample{};
+        // A fresh calibrated sample is required: invalid/stale data never causes sleep.
+        if (!SampleBattery(sample)) {
+            ESP_LOGW(TAG, "low-power recheck invalid; motors remain inhibited until valid recovery");
+            battery_shutdown_queued_.store(false);
+            return;
+        }
+        if (sample.battery_mv >= kBatteryRecoverMv ||
+            (battery_charging_.load() && sample.usb_mv > 3500 &&
+             sample.battery_mv >= kBatteryStartMv)) {
+            ESP_LOGI(TAG, "low-power shutdown cancelled by power recheck");
+            motor_->SetPowerInhibited(false);
+            battery_shutdown_pending_.store(false);
+            battery_shutdown_queued_.store(false);
+            return;
+        }
+        StopBoardGreenFollow();
+        ExploreRunner::Instance().Stop();
+        SpeechMotion::Instance().Abort();
+        motor_->SetPowerInhibited(true);
+        const esp_err_t err = esp_sleep_enable_timer_wakeup(5ULL * 1000 * 1000);
+        if (err != ESP_OK || !HoldMotorPads()) {
+            ESP_LOGE(TAG, "low-power shutdown unavailable: timer=%s", esp_err_to_name(err));
+            // Sleep infrastructure failure must not restart a confirmed depleted motor load.
+            battery_shutdown_queued_.store(false);
+            return;
+        }
+        battery_recovery_latched = true;
+        ESP_LOGW(TAG, "low-power deep sleep: battery=%dmV USB=%dmV; timer wake in 5s",
+                 sample.battery_mv, sample.usb_mv);
+        // No further application callbacks run after this main-loop callback.
+        gpio_deep_sleep_hold_en();
+        esp_deep_sleep_start();
+    }
+
+    void ReadBattery() {
+        // Main-loop ADC faults cannot invalidate USB debounce midway through this publication.
+        std::lock_guard<std::recursive_mutex> lock(battery_sample_mutex_);
+        BatterySample sample{};
+        if (!SampleBattery(sample)) {
+            usb_valid_count_ = low_battery_count_ = 0;
+            battery_charging_.store(false);
+            return;
+        }
+        const int bat_mv = sample.battery_mv;
+        const int usb_mv = sample.usb_mv;
         const bool was_usb = battery_charging_.load();
-        const bool usb_present = usb_mv > (was_usb ? 3500 : 4000);
+        const bool usb_candidate = usb_mv > (was_usb ? 3500 : 4000);
+        usb_valid_count_ = usb_candidate ? usb_valid_count_ + 1 : 0;
+        if (usb_valid_count_ > 3) usb_valid_count_ = 3;
+        const bool usb_present = usb_candidate && (was_usb || usb_valid_count_ >= 3);
+        battery_charging_.store(usb_present);
+        // VBUS presence does not prove the charger can sustain the system load.
+        low_battery_count_ = bat_mv <= kBatteryShutdownMv ? low_battery_count_ + 1 : 0;
+        if (low_battery_count_ > 3) low_battery_count_ = 3;
+        if (low_battery_count_ >= 3 && !battery_shutdown_pending_.exchange(true)) {
+            // Revoke autonomous motion before inhibiting power; never resume this lease after recovery.
+            StopBoardGreenFollow();
+            motor_->SetPowerInhibited(true);
+        }
+        if (battery_shutdown_pending_.load() && !battery_shutdown_queued_.exchange(true)) {
+            Application::GetInstance().Schedule([this]() { ShutdownForLowBattery(); });
+        }
         battery_filtered_mv_ = battery_filtered_mv_ == 0 || usb_present != was_usb
                                    ? bat_mv
                                    : (battery_filtered_mv_ * 3 + bat_mv) / 4;
 
-        // Approximate resting-voltage curve for a 4.2V Li-ion cell. Motor load,
-        // cell chemistry and charging voltage still affect this estimate.
-        static constexpr int volts[] = {3300, 3500, 3600, 3700, 3750, 3800,
-                                        3850, 3900, 4000, 4100, 4200};
-        static constexpr int levels[] = {0, 5, 10, 20, 30, 40, 50, 60, 75, 90, 100};
-        int pct = 0;
-        for (int i = 1; i < 11; ++i) {
-            if (battery_filtered_mv_ >= volts[i]) {
-                pct = levels[i];
-            } else if (battery_filtered_mv_ > volts[i - 1]) {
-                pct = levels[i - 1] + (battery_filtered_mv_ - volts[i - 1]) *
-                                          (levels[i] - levels[i - 1]) / (volts[i] - volts[i - 1]);
-                break;
-            } else {
-                break;
-            }
-        }
+        const int pct = EstimateBatteryPercent(battery_filtered_mv_);
         const int old_pct = battery_pct_.exchange(pct);
-        battery_charging_ = usb_present;
         const int64_t now_ms = esp_timer_get_time() / 1000;
         if (now_ms - battery_log_ms_ >= 30000 || was_usb != usb_present) {
             battery_log_ms_ = now_ms;
@@ -849,10 +1266,36 @@ private:
         if (display_ && (old_pct != pct || was_usb != usb_present)) {
             display_->SetBatteryInfo(pct, usb_present);
         }
-        // The first valid ADC sample establishes the baseline, including USB boot.
-        if (old_pct >= 0 && !was_usb && usb_present) {
+        // Retry at most once per 2s battery tick, with one main-loop callback in flight.
+        if (!usb_present) oled_recovery_attempts_.store(0);
+        if (!was_usb && usb_present) oled_recovery_attempts_.store(3);
+        if (usb_present && bat_mv >= kBatteryStartMv && oled_recovery_attempts_.load() > 0 &&
+            !oled_recovery_queued_.exchange(true)) {
             Application::GetInstance().Schedule([this]() {
-                if (!battery_charging_.load() || !display_ || !display_->ShowPowerConnected()) return;
+                BatterySample latest{};
+                if (oled_recovery_attempts_.load() <= 0 || !battery_charging_.load() ||
+                    !SampleBattery(latest) || latest.usb_mv <= 3500 ||
+                    latest.battery_mv < kBatteryStartMv || !display_) {
+                    oled_recovery_queued_.store(false);
+                    return;
+                }
+                oled_recovery_attempts_.fetch_sub(1);
+                bool recovered = false;
+                if (!panel_) {
+                    InitializeOledDisplay();  // Attach candidates to the existing renderer; preserve I2C1.
+                    recovered = panel_ != nullptr;
+                } else if (car_oled_ready_) {
+                    recovered = static_cast<CarOledDisplay*>(display_)->ReinitializePanel();
+                }
+                if (!recovered) {
+                    ESP_LOGW(TAG, "USB stable but OLED recovery failed; %d retries remain",
+                             oled_recovery_attempts_.load());
+                    oled_recovery_queued_.store(false);
+                    return;
+                }
+                oled_recovery_attempts_.store(0);
+                oled_recovery_queued_.store(false);
+                if (!display_->ShowPowerConnected()) return;
                 ESP_LOGI(TAG, "External power connected: mechanical OLED feedback");
                 Application::GetInstance().PlayIdleSound(std::string_view(
                     reinterpret_cast<const char*>(power_link_start), power_link_end - power_link_start));
@@ -874,24 +1317,22 @@ private:
         ESP_ERROR_CHECK(i2c_new_master_bus(&bus_config, &codec_i2c_bus_));
     }
 
-    void InitializeOledDisplay() {
-        // Nothing renders until initialization succeeds, so failed resources can be released here.
-        auto fallback = [this](const char* stage, esp_err_t err) {
-            ESP_LOGW(TAG, "OLED %s failed: %s; continuing without display", stage,
+    void InitializeOledDisplay(bool start_renderer = true) {
+        // Only unattached candidates can be released; the shared bus survives recovery failures.
+        esp_lcd_panel_io_handle_t candidate_io = nullptr;
+        esp_lcd_panel_handle_t candidate_panel = nullptr;
+        auto fallback = [this, start_renderer, &candidate_io, &candidate_panel](
+                            const char* stage, esp_err_t err) {
+            ESP_LOGW(TAG, "OLED %s failed: %s; retaining display state for USB recovery", stage,
                      esp_err_to_name(err));
-            if (panel_) {
-                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_del(panel_));
-                panel_ = nullptr;
+            if (candidate_panel) ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_del(candidate_panel));
+            if (candidate_io) ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_del(candidate_io));
+            if (start_renderer && !display_) {
+                display_ = new CarOledDisplay(nullptr, nullptr, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                              DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+                car_oled_ready_ = true;
+                oled_recovery_attempts_.store(3);  // USB may already be present after the startup gate.
             }
-            if (panel_io_) {
-                ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_del(panel_io_));
-                panel_io_ = nullptr;
-            }
-            if (display_i2c_bus_) {
-                ESP_ERROR_CHECK_WITHOUT_ABORT(i2c_del_master_bus(display_i2c_bus_));
-                display_i2c_bus_ = nullptr;
-            }
-            display_ = new NoDisplay();
         };
         i2c_master_bus_config_t bus_config = {
             .i2c_port = I2C_NUM_1,
@@ -903,7 +1344,8 @@ private:
             .trans_queue_depth = 0,
             .flags = { .enable_internal_pullup = 1 },
         };
-        esp_err_t err = i2c_new_master_bus(&bus_config, &display_i2c_bus_);
+        esp_err_t err = ESP_OK;
+        if (!display_i2c_bus_) err = i2c_new_master_bus(&bus_config, &display_i2c_bus_);
         if (err != ESP_OK) {
             fallback("I2C1 bus creation", err);
             return;
@@ -915,9 +1357,17 @@ private:
         io_config.dc_bit_offset = 6;
         io_config.lcd_cmd_bits = 8;
         io_config.lcd_param_bits = 8;
-        err = esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &panel_io_);
+        err = esp_lcd_new_panel_io_i2c(display_i2c_bus_, &io_config, &candidate_io);
         if (err != ESP_OK) {
             fallback("panel IO creation", err);
+            return;
+        }
+        if (!start_renderer) {
+            // SSD1306 DISPLAY_OFF; no panel renderer exists and DistanceGuard has not started.
+            err = esp_lcd_panel_io_tx_param(candidate_io, 0xAE, nullptr, 0);
+            if (err != ESP_OK)
+                ESP_LOGW(TAG, "battery wait OLED off failed: %s", esp_err_to_name(err));
+            ESP_ERROR_CHECK_WITHOUT_ABORT(esp_lcd_panel_io_del(candidate_io));
             return;
         }
         esp_lcd_panel_ssd1306_config_t ssd1306_config = {
@@ -927,26 +1377,41 @@ private:
         panel_config.reset_gpio_num = GPIO_NUM_NC;
         panel_config.bits_per_pixel = 1;
         panel_config.vendor_config = &ssd1306_config;
-        err = esp_lcd_new_panel_ssd1306(panel_io_, &panel_config, &panel_);
+        err = esp_lcd_new_panel_ssd1306(candidate_io, &panel_config, &candidate_panel);
         if (err != ESP_OK) {
             fallback("SSD1306 creation", err);
             return;
         }
-        err = esp_lcd_panel_reset(panel_);
-        if (err == ESP_OK)
-            err = esp_lcd_panel_init(panel_);
-        if (err == ESP_OK)
-            err = esp_lcd_panel_invert_color(panel_, false);
-        if (err == ESP_OK)
-            err = esp_lcd_panel_mirror(panel_, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
-        if (err == ESP_OK)
-            err = esp_lcd_panel_disp_on_off(panel_, true);
+        // SSD1306 init does not reset contrast; restore the normal reset value after the gate.
+        const uint8_t contrast = 0x7F;
+        err = esp_lcd_panel_io_tx_param(candidate_io, 0x81, &contrast, 1);
         if (err != ESP_OK) {
-            fallback("SSD1306 initialization", err);
+            fallback("SSD1306 contrast", err);
             return;
         }
-        display_ = new CarOledDisplay(panel_io_, panel_, DISPLAY_WIDTH, DISPLAY_HEIGHT,
-                                      DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        if (display_) {
+            if (!static_cast<CarOledDisplay*>(display_)->AttachPanel(candidate_io, candidate_panel)) {
+                fallback("SSD1306 attach", ESP_FAIL);
+                return;
+            }
+        } else {
+            err = esp_lcd_panel_reset(candidate_panel);
+            if (err == ESP_OK) err = esp_lcd_panel_init(candidate_panel);
+            if (err == ESP_OK) err = esp_lcd_panel_invert_color(candidate_panel, false);
+            if (err == ESP_OK)
+                err = esp_lcd_panel_mirror(candidate_panel, DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+            if (err == ESP_OK) err = esp_lcd_panel_disp_on_off(candidate_panel, true);
+            if (err != ESP_OK) {
+                fallback("SSD1306 initialization", err);
+                return;
+            }
+            display_ = new CarOledDisplay(candidate_io, candidate_panel, DISPLAY_WIDTH, DISPLAY_HEIGHT,
+                                          DISPLAY_MIRROR_X, DISPLAY_MIRROR_Y);
+        }
+        // Publish only handles now borrowed by the stable display object.
+        panel_io_ = candidate_io;
+        panel_ = candidate_panel;
+        car_oled_ready_ = true;
         ESP_LOGI(TAG, "SSD1306 ready: I2C1 SDA=%d SCL=%d addr=0x3C %dx%d %luHz",
                  (int)DISPLAY_SDA_PIN, (int)DISPLAY_SCL_PIN, DISPLAY_WIDTH, DISPLAY_HEIGHT,
                  (unsigned long)kOledI2cSpeedHz);
@@ -979,6 +1444,13 @@ public:
         if (!motor_->InitPWM()) {
             ESP_LOGE(TAG, "Motor PWM init failed");
         }
+        ReleaseMotorPads();  // Release deep-sleep holds only after zero-duty PWM is configured.
+        const esp_reset_reason_t reset = esp_reset_reason();
+        ESP_LOGI(TAG, "boot reset_reason=%d%s", (int)reset,
+                 reset == ESP_RST_BROWNOUT ? " (brownout; battery recovery gate latched)" : "");
+        if (reset == ESP_RST_BROWNOUT) battery_recovery_latched = true;
+        InitializeBatteryAdc();
+        WaitForBatteryAdmission();
         RestoreMotorConfig(motor_);   // 恢复 NVS 里的接线修正/速度上限
         ESP_LOGI(TAG, "V2_PINMAP_4748_MOTOR_1141: OLED SDA=%d SCL=%d addr=0x3C; "
                       "motor LF=%d LB=%d RF=%d RB=%d; RGB=%d (NC)",
@@ -995,11 +1467,19 @@ public:
             ESP_LOGW(TAG, "DistanceGuard not started: sensor presence and corrected bus unverified; "
                           "no ranging/probes, obstacle/fall protection disabled");
         }
-        InitializeBattery();   // 电量检测：IO3 电池电压 / IO4 充电检测 → 屏幕状态栏
+        // Construct after motor initialization; GPIO0 only stops an active exploration.
+        exploration_stop_button_ = new Button(BOOT_BUTTON_GPIO);
+        exploration_stop_button_->OnPressDown([]() {
+            StopBoardGreenFollow();
+            if (ExploreRunner::Instance().running()) ExploreRunner::Instance().Stop();
+        });
         // Camera recovery can replace the shared bus before the codec is materialized.
         InitializeCamera();
         InitializeTools();
         SpeechMotion::Instance().Initialize(motor_);
+        InitializeConversationKey();
+        StartBatteryMonitor();  // Constructor gate owns ADC sampling until all board objects exist.
+        StartIdlePowerSave();
     }
 
     // 语音控制电机的 MCP 工具：AI 听到"往前走/左转/停"后调用
@@ -1010,6 +1490,7 @@ public:
         //   注册后：Drive() 发起时被拒 + RampTick/SafetyTick(50ms) 跑动途中拦停。
         Motor2WD::SetForwardBlockHook(DistanceGuardBlocksForward);
         motor_->StartSafetyTimer();
+        GreenFollow::Instance().SetSafetyCheck(GreenFollowSafetyCheck);
         // 行驶中（不是发起时）被拦：工具结果早就返回了，来不及纠正模型 ——
         //   C3 实测三条反馈路径都不通（服务端 notification 被忽略 / MCP 返回太晚 /
         //   本地提示音用户不要），所以这里只留证据日志，不假装能播报。
@@ -1096,6 +1577,7 @@ public:
                 Property("speed", kPropertyTypeInteger, 50, 20, 100),
                 Property("duration", kPropertyTypeInteger, 2, 1, 10),
             }), [this](const PropertyList& properties) -> ReturnValue {
+                StopBoardGreenFollow();
                 ExploreRunner::Instance().Stop();   // 手动动作优先，先停探索（否则 25ms 后被拉起来）
                 std::string dir = properties["direction"].value<std::string>();
                 int speed = properties["speed"].value<int>();
@@ -1132,6 +1614,49 @@ public:
                 return true;
             });
 
+        mcp_server.AddTool("self.car.follow",
+            "Follow bright green using the camera. action=start|stop|status; duration_s defaults to 60, "
+            "valid 5..120 seconds. observe_only defaults true and must remain true for the initial test; "
+            "when false, movement additionally requires fresh clear DistanceGuard data and no performance mode. "
+            "A start reply may be pending; query status until running is confirmed.",
+            PropertyList({Property("action", kPropertyTypeString),
+                          Property("duration_s", kPropertyTypeInteger, 60, 5, 120),
+                          Property("observe_only", kPropertyTypeBoolean, true)}),
+            [this](const PropertyList& p) -> ReturnValue {
+                const std::string action = p["action"].value<std::string>();
+                auto& follow = GreenFollow::Instance();
+                if (action == "status") return follow.StatusJson();
+                if (action == "stop") {
+                    StopBoardGreenFollow();
+                    return follow.StatusJson();
+                }
+                if (action != "start") return "rejected: action must be start, stop, or status";
+                const int sec = p["duration_s"].value<int>();
+                const bool observe = p["observe_only"].value<bool>();
+                if (sec < 5 || sec > 120) return "rejected: duration_s must be 5..120";
+                ExploreRunner::Instance().Stop();
+                esp_timer_stop(stop_timer_);
+                motor_->Stop();
+                uint32_t generation;
+                {
+                    std::lock_guard<std::mutex> lock(green_follow_request_mutex);
+                    generation = green_follow_request_generation.fetch_add(1) + 1;
+                    green_follow_start_pending.store(false);
+                    green_follow_start_accepted.store(false);
+                }
+                if (!PrepareAndStartGreenFollow(static_cast<uint32_t>(sec) * 1000u, observe,
+                                                generation))
+                    return std::string("rejected: ") + GetBoardGreenFollowState();
+                {
+                    std::lock_guard<std::mutex> lock(green_follow_request_mutex);
+                    if (generation != green_follow_request_generation.load())
+                        return std::string("rejected: follow was stopped during startup");
+                    green_follow_requested_observe.store(observe);
+                    green_follow_start_accepted.store(true);
+                }
+                return follow.StatusJson();
+            });
+
         // ── 探索模式（C3 同款）：语音"探索两分钟" ──
         mcp_server.AddTool("self.car.explore",
             "Random-walk exploration with automatic obstacle/edge avoidance. "
@@ -1147,6 +1672,7 @@ public:
                 std::string a = p["action"].value<std::string>();
                 auto& ex = ExploreRunner::Instance();
                 if (a == "stop") {
+                    StopBoardGreenFollow();
                     ex.Stop();
                     esp_timer_stop(stop_timer_);
                     motor_->Stop();   // 顺带中止序列，别让跳舞在"停"之后继续
@@ -1156,6 +1682,7 @@ public:
                     return ex.StatusJson();
                 }
                 if (a == "start") {
+                    StopBoardGreenFollow();
                     int sec = p["duration_s"].value<int>();
                     int spd = p["speed_percent"].value<int>();
                     if (sec < 5) sec = 5;
@@ -1171,6 +1698,7 @@ public:
         mcp_server.AddTool("self.robot.stop",
             "Stop the robot immediately (also stops exploration mode).",
             PropertyList(), [this](const PropertyList&) -> ReturnValue {
+                StopBoardGreenFollow();
                 ExploreRunner::Instance().Stop();   // 否则它 25ms 后又把电机拉起来
                 esp_timer_stop(stop_timer_);
                 motor_->Stop();
@@ -1220,6 +1748,7 @@ public:
                 Property("steps", kPropertyTypeString)
             }),
             [this](const PropertyList& p) -> ReturnValue {
+                StopBoardGreenFollow();
                 ExploreRunner::Instance().Stop();   // 手动序列优先
                 std::string steps = p["steps"].value<std::string>();
                 // 首段是前进就按安全层判（0,100,800 这种）；被拦同样把话返回给模型
@@ -1263,6 +1792,7 @@ public:
                 Property("duration_ms", kPropertyTypeInteger, 0, 0, 15000)
             }),
             [this](const PropertyList& p) -> ReturnValue {
+                StopBoardGreenFollow();
                 ExploreRunner::Instance().Stop();   // 任何预设动作都优先于探索
                 std::string a = p["action"].value<std::string>();
                 int want_ms = p["duration_ms"].value<int>();
@@ -1451,12 +1981,145 @@ public:
     Motor2WD& motor() { return *motor_; }
 };
 
+extern "C" void StopBoardGreenFollow();
+
 static S3RobotV2Board& Robot() {
     return static_cast<S3RobotV2Board&>(Board::GetInstance());
 }
 
+namespace {
+std::atomic<bool> green_follow_start_pending{false};
+std::atomic<bool> green_follow_start_accepted{false};
+std::atomic<bool> green_follow_requested_observe{true};
+std::atomic<uint32_t> green_follow_request_generation{0};
+std::mutex green_follow_request_mutex;
+
+bool GreenFollowSafetyCheck() {
+    return DistanceGuard::Instance().ReadyForFollowing();
+}
+
+bool PrepareAndStartGreenFollow(uint32_t duration_ms, bool observe_only,
+                                uint32_t expected_generation) {
+    auto& app = Application::GetInstance();
+    auto& board = Robot();
+    if (expected_generation != 0 &&
+        expected_generation != green_follow_request_generation.load()) return false;
+    if (app.IsPerformanceMode() || !board.GetCamera() ||
+        (!observe_only && !GreenFollowSafetyCheck())) {
+        if (expected_generation == 0 ||
+            expected_generation == green_follow_request_generation.load())
+            app.SetGreenFollowActive(false);
+        return false;
+    }
+    ExploreRunner::Instance().Stop();
+    GreenFollow::Instance().Stop();
+    board.motor().Stop();
+    if (!app.BeginGreenFollow() || !app.GreenFollowReady()) {
+        if (expected_generation == 0 ||
+            expected_generation == green_follow_request_generation.load())
+            app.SetGreenFollowActive(false);
+        return false;
+    }
+    {
+        std::lock_guard<std::mutex> lock(green_follow_request_mutex);
+        if (expected_generation != 0 &&
+            expected_generation != green_follow_request_generation.load()) return false;
+        if (!GreenFollow::Instance().Start(&board.motor(), duration_ms, observe_only)) {
+            app.SetGreenFollowActive(false);
+            return false;
+        }
+    }
+    MarkMotorBusyForApp(duration_ms);
+    return true;
+}
+}  // namespace
+
+extern "C" bool StartBoardGreenFollow(int duration_s, bool observe_only) {
+    auto& app = Application::GetInstance();
+    auto& board = Robot();
+    if (duration_s < 30 || duration_s > 120 || app.IsPerformanceMode() ||
+        !board.GetCamera() ||
+        (!observe_only && !GreenFollowSafetyCheck())) return false;
+    std::lock_guard<std::mutex> lock(green_follow_request_mutex);
+    if (green_follow_start_pending.exchange(true)) return false;
+    const uint32_t generation = green_follow_request_generation.fetch_add(1) + 1;
+    green_follow_requested_observe.store(observe_only);
+    green_follow_start_accepted.store(true);
+    app.Schedule([duration_s, observe_only, generation]() {
+        if (generation != green_follow_request_generation.load()) return;
+        const bool started = PrepareAndStartGreenFollow(
+            static_cast<uint32_t>(duration_s) * 1000u, observe_only, generation);
+        if (generation == green_follow_request_generation.load()) {
+            green_follow_start_accepted.store(started);
+            green_follow_start_pending.store(false);
+        }
+    });
+    return true;  // accepted for main-task preparation; poll state for final result
+}
+
+extern "C" void StopBoardGreenFollow() {
+    bool had_follow = false;
+    {
+        std::lock_guard<std::mutex> lock(green_follow_request_mutex);
+        had_follow = green_follow_start_pending.load() ||
+                     green_follow_start_accepted.load() ||
+                     GreenFollow::Instance().running();
+        if (!had_follow) return;
+        green_follow_request_generation.fetch_add(1);
+        GreenFollow::Instance().Stop();  // revoke motor ownership immediately
+        green_follow_start_pending.store(false);
+        green_follow_start_accepted.store(false);
+    }
+    Application::GetInstance().SetGreenFollowActive(false);
+}
+
+static void ReconcileGreenFollow() {
+    if (green_follow_start_accepted.load() && !green_follow_start_pending.load() &&
+        !GreenFollow::Instance().running()) {
+        StopBoardGreenFollow();
+    }
+}
+
+extern "C" void HandleBoardToggleChat() {
+    StopBoardGreenFollow();
+    // Queue the toggle after SetGreenFollowActive's queued cleanup so the event
+    // cannot be rejected by IsVoiceInputBlocked before the cleanup is applied.
+    auto& app = Application::GetInstance();
+    app.Schedule([&app]() { app.ToggleChatState(); });
+}
+
+extern "C" const char* GetBoardGreenFollowState() {
+    thread_local std::string json;
+    if (green_follow_start_pending.load()) {
+        json = "{\"running\":true,\"observe_only\":";
+        json += green_follow_requested_observe.load() ? "true" : "false";
+        json += ",\"state\":\"starting\",\"remaining_ms\":0,\"frame_age_ms\":-1,"
+                "\"frames\":0,\"found\":false,\"acquired\":false,\"near\":false,"
+                "\"cx\":0,\"cy\":0,\"area\":0,\"bbox\":{\"x\":0,\"y\":0,\"w\":0,\"h\":0},"
+                "\"steer\":0,\"throttle\":0,\"grid_w\":80,\"grid_h\":60,"
+                "\"available\":true,\"pending\":true,\"accepted\":true}";
+        return json.c_str();
+    }
+    const std::string status = GreenFollow::Instance().StatusJson();
+    const size_t end = status.rfind('}');
+    json.assign(status, 0, end == std::string::npos ? status.size() : end);
+    json += ",\"available\":true,\"pending\":false,\"accepted\":";
+    json += green_follow_start_accepted.load() ? "true}" : "false}";
+    return json.c_str();
+}
+
+extern "C" void OnRobotExplorationWakeWord() {
+    StopBoardGreenFollow();
+    // Stop shares the worker's motor lock, including its post-retreat recheck.
+    // Application stops music synchronously before starting the new voice session.
+    ExploreRunner::Instance().Stop(false);
+    SpeechMotion::Instance().Abort();
+    Robot().motor().Stop();
+}
+
 // 网页遥控的差速控制弱符号实现（web_server.cc InvokeSteer 无回调时走这里）
 extern "C" void HandleBoardSteerControl(int steer, int throttle) {
+    StopBoardGreenFollow();
     ExploreRunner::Instance().Stop();
     // 遥控可达 40Hz，忙窗口每 600ms 续一次，避免逐帧日志影响语音。
     static std::atomic<TickType_t> last_busy_tick{0};
@@ -1492,6 +2155,7 @@ extern "C" void HandleBoardSteerControl(int steer, int throttle) {
 //   网页 {t:"cam_rotate"} 触发；gc0308 的 hmirror/vflip 是 sensor 硬件翻转，
 //   运行时写寄存器立即生效（下一帧），零 CPU 开销。
 extern "C" void HandleCameraRotate() {
+    StopBoardGreenFollow();
     Camera* cam = Robot().GetCamera();
     if (!cam) return;
     Settings s("camera", true);          // NVS_READWRITE：一次打开可读可写
@@ -1522,10 +2186,11 @@ extern "C" void HandleMotorActionForDance(uint8_t speed_percent) {
 extern "C" bool GetMotorSwapLr()      { return Robot().motor().GetSwapLr(); }
 extern "C" bool GetMotorInvertLeft()  { return Robot().motor().GetInvertLeft(); }
 extern "C" bool GetMotorInvertRight() { return Robot().motor().GetInvertRight(); }
-extern "C" void SetMotorSwapLr(bool v)      { Robot().motor().SetSwapLr(v); }
-extern "C" void SetMotorInvertLeft(bool v)  { Robot().motor().SetInvertLeft(v); }
-extern "C" void SetMotorInvertRight(bool v) { Robot().motor().SetInvertRight(v); }
+extern "C" void SetMotorSwapLr(bool v)      { StopBoardGreenFollow(); Robot().motor().SetSwapLr(v); }
+extern "C" void SetMotorInvertLeft(bool v)  { StopBoardGreenFollow(); Robot().motor().SetInvertLeft(v); }
+extern "C" void SetMotorInvertRight(bool v) { StopBoardGreenFollow(); Robot().motor().SetInvertRight(v); }
 extern "C" void OnMotorCalibChanged(bool swap_lr, bool inv_l, bool inv_r) {
+    StopBoardGreenFollow();
     // ⚠️ 必须是 true（读写）：false 时 SetInt 只打 warning、不落盘 ——
     //   之前勾选左右对调/反接，当场生效、一断电就回到默认，就是这个坑。
     Settings s("motor", true);   // 断电保持（RestoreMotorConfig 开机恢复）
@@ -1555,6 +2220,7 @@ extern "C" void RobotGetMotorConfig(WebServer::MotorActionConfig* out) {
 }
 
 extern "C" void RobotSetMotorConfig(const WebServer::MotorActionConfig* c) {
+    StopBoardGreenFollow();
     {
         // ⚠️ true = 可写；false 时下面所有 SetInt 都会被静默丢弃（断电全丢）
         Settings s("motor", true);
@@ -1620,6 +2286,7 @@ extern "C" const char* GetDistanceGuardStatusJson() {
 //  direction 沿用编码：0=停 1=右转 2=后退 3=左转 4=前进
 // ───────────────────────────────────────────────────────────────────
 extern "C" void HandleMotorActionForApplication(int direction, int speed, int duration_ms, int priority) {
+    StopBoardGreenFollow();
     ExploreRunner::Instance().Stop();   // 网页摇杆接管 → 先停探索
     auto& motor = Robot().motor();
     int steer = 0, throttle = 0;
@@ -1639,6 +2306,7 @@ extern "C" void HandleMotorActionForApplication(int direction, int speed, int du
 //   ⚠️ 之前一直是 weak 空符号（无实现）→ 按钮点了电机完全不动。
 //   motor_action 语义（对齐 web_server.cc 调用）：1=前进 2=后退 3=左转 4=右转。
 extern "C" void HandleMotorExecuteByEnum(int motor_action, int speed, int duration_ms) {
+    StopBoardGreenFollow();
     ExploreRunner::Instance().Stop();   // 网页方向键接管 → 先停探索
     auto& motor = Robot().motor();
     int steer = 0, throttle = 0;
@@ -1655,8 +2323,10 @@ extern "C" void HandleMotorExecuteByEnum(int motor_action, int speed, int durati
 
 // 显式情感动作保留原用户动作；LLM 自动情绪只走 OnRobotAutoEmotion 的原地轻摆。
 extern "C" void HandleMotorActionForEmotion(const char* emotion) {
+    StopBoardGreenFollow();
     auto& motor = Robot().motor();
     if (!emotion) return;
+    ExploreRunner::Instance().Stop();
     std::string e(emotion);
     const uint8_t fwd = 70, back = 50;
     if (e == "happy" || e == "loving" || e == "wake" || e == "wakeup") {
@@ -1674,6 +2344,8 @@ extern "C" void HandleMotorActionForEmotion(const char* emotion) {
 // C3 小车移植：舞蹈 = 四步一轮（前 300 / 原地左 250 / 原地右 250 / 后 300 = 1100ms）
 //   duration_ms=0 → 一轮；否则循环拼段直到凑满（上限 15s，64 段）
 extern "C" void HandleMotorActionForDanceFor(uint8_t speed, uint32_t duration_ms) {
+    StopBoardGreenFollow();
+    ExploreRunner::Instance().Stop();
     auto& motor = Robot().motor();
     int s = (int)speed;
     if (s < 1) s = 1;

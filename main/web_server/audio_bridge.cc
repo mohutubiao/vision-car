@@ -117,8 +117,18 @@ void Start() {
     // 下行发送任务：优先级比 uplink 低，比图传编码高；栈 5K 是因为
     //   httpd_ws_send_frame_async 内部会有几十字节的临时缓冲与 lwIP 调用。
     g_down_sem = xSemaphoreCreateBinary();
-    if (g_down_sem == nullptr ||
-        xTaskCreatePinnedToCore(DownlinkTask, "audio_down", 5120, nullptr, 4, nullptr, 1) != pdPASS) {
+    if (g_down_sem == nullptr) {
+        g_started.store(false);
+        ESP_LOGE(TAG, "downlink semaphore create failed");
+        return;
+    }
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
+    ok = xTaskCreatePinnedToCoreWithCaps(DownlinkTask, "audio_down", 5120, nullptr, 4, nullptr, 1,
+                                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
+    ok = xTaskCreatePinnedToCore(DownlinkTask, "audio_down", 5120, nullptr, 4, nullptr, 1);
+#endif
+    if (ok != pdPASS) {
         g_started.store(false);
         ESP_LOGE(TAG, "downlink task create failed");
         return;

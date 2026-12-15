@@ -123,6 +123,9 @@ public:
     // 自定义唤醒词（/api/wakeword）：GET 读当前值 / POST 写 NVS
     //   POST 只收拼音（cmd）+ 中文显示（display），**重启后生效**
     static esp_err_t api_wakeword_handler(httpd_req_t *req);
+
+    // Independent bounded green-follow command/status bridge (V2 capability only).
+    static esp_err_t api_follow_handler(httpd_req_t *req);
     // 开机时把 NVS 里的显示模式应用到屏幕（别的板子没有 OledDisplay → 走基类空实现）
     static void ApplySavedChatDisplayMode();
 
@@ -234,14 +237,20 @@ private:
     // 内部：控制模式
     static void control_mode_timer_task(void* arg);
     void CancelControlModeTimer();
-    void StartControlModeTimerLocked();
+    bool StartControlModeTimerLocked();
     void SetControlModeEnabled(bool enabled);  // 状态变更 + 通知应用层（通过弱符号）
 
     // 内部：WebSocket 客户端
-    void AddWsClient(int fd, httpd_handle_t owner);
+    struct WsSessionContext {
+        WebServer* server;
+        WsClient client;
+    };
+    bool AddWsClient(httpd_req_t* req);
+    static void FreeWsSessionContext(void* ctx);
+    void RemoveFailedWsClients();
     bool IsWsClientAudio(int fd);
     void SetWsClientControl(int fd, bool on);
-    void RemoveWsClient(int fd);
+    void RemoveWsClient(const WsClient& client);
     void SendToAllWsClients(const char* json, size_t len);
     // 二进制广播（图传页下行音频 PCM），只有 audio_on 的客户端会收到
     void SendBinaryToWsClients(const uint8_t* data, size_t len);

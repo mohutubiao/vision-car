@@ -84,4 +84,3 @@ public:
     // Set emotion/mood for the animated eyes
     void SetEmotion(const char* emotion);
 };
-

@@ -31,6 +31,7 @@ extern "C" void OnRobotSpeechState(bool speaking);
 extern "C" void OnRobotSpeechAbort();
 extern "C" void OnRobotAutoEmotion(const char* emotion);
 extern "C" void OnRobotPerformanceMode(bool active);
+extern "C" void OnRobotExplorationWakeWord();
 #endif
 // 网页配置桥接（NVS 存取 + 接线修正即时应用，实现在板级）
 extern "C" void RobotGetMotorConfig(WebServer::MotorActionConfig* out) __attribute__((weak));
@@ -73,7 +74,14 @@ Application::~Application() {
     vEventGroupDelete(event_group_);
 }
 
-bool Application::SetDeviceState(DeviceState state) { return state_machine_.TransitionTo(state); }
+bool Application::SetDeviceState(DeviceState state) {
+    if (IsVoiceInputBlocked() &&
+        (state == kDeviceStateConnecting || state == kDeviceStateListening ||
+         state == kDeviceStateSpeaking || state == kDeviceStateAudioTesting)) {
+        return false;
+    }
+    return state_machine_.TransitionTo(state);
+}
 
 void Application::Initialize() {
     auto& board = Board::GetInstance();
@@ -133,7 +141,7 @@ void Application::Initialize() {
         switch (new_state) {
             case kDeviceStateIdle:
                 display->ExitBootAnim();   // ── 开机动画收尾 → 待机时钟 ──
-                display->SetAnimatedEmotionMode(false);
+                display->SetAnimatedEmotionMode(IsVoiceInputBlocked());
                 display->SetSpeaking(false);
                 display->ShowClock(true);
                 break;
@@ -245,10 +253,14 @@ void Application::Run() {
         MAIN_EVENT_VAD_CHANGE | MAIN_EVENT_CLOCK_TICK | MAIN_EVENT_ERROR |
         MAIN_EVENT_NETWORK_CONNECTED | MAIN_EVENT_NETWORK_DISCONNECTED | MAIN_EVENT_TOGGLE_CHAT |
         MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_ACTIVATION_DONE |
-        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED;
+        MAIN_EVENT_STATE_CHANGED | MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_PERFORMANCE_CHANGED;
 
     while (true) {
         auto bits = xEventGroupWaitBits(event_group_, ALL_EVENTS, pdTRUE, pdFALSE, portMAX_DELAY);
+
+        if (bits & MAIN_EVENT_PERFORMANCE_CHANGED) {
+            UpdatePerformanceMode();
+        }
 
         if (bits & MAIN_EVENT_ERROR) {
             SetMusicPlayback(false);
@@ -309,6 +321,7 @@ void Application::Run() {
 
         if (bits & MAIN_EVENT_SEND_AUDIO) {
             while (auto packet = audio_service_.PopPacketFromSendQueue()) {
+                if (IsVoiceInputBlocked() || voice_session_suspended_.load()) continue;
                 if (protocol_ && !protocol_->SendAudio(std::move(packet))) {
                     // Drop the remaining packets. Leaving them in the queue would
                     // stall the Opus codec task (it waits for queue space), which in
@@ -350,7 +363,7 @@ void Application::Run() {
                     idle_sound_drained_ms_ = now_ms;
                 } else if (now_ms - idle_sound_drained_ms_ >= 300) {
                     idle_sound_active_ = false;
-                    if (GetDeviceState() == kDeviceStateIdle && !perf_active_.load()) {
+                    if (GetDeviceState() == kDeviceStateIdle && !IsVoiceInputBlocked()) {
                         audio_service_.EnableWakeWordDetection(true);
                     }
                 }
@@ -716,12 +729,14 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
     protocol_->OnConnected([this]() { DismissAlert(); });
 
     protocol_->OnNetworkError([this](const std::string& message) {
+        if (voice_session_suspended_.load()) return;
         last_error_message_ = message;
         xEventGroupSetBits(event_group_, MAIN_EVENT_ERROR);
     });
 
     protocol_->OnIncomingAudio([this](std::unique_ptr<AudioStreamPacket> packet) {
-        if (GetDeviceState() == kDeviceStateSpeaking) {
+        if (!IsVoiceInputBlocked() && !voice_session_suspended_.load() &&
+            GetDeviceState() == kDeviceStateSpeaking) {
             if (!audio_service_.PushPacketToDecodeQueue(std::move(packet))) {
                 static std::atomic<unsigned> rejected_packets{0};
                 static std::atomic<TickType_t> last_warning_tick{0};
@@ -748,6 +763,7 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
     });
 
     auto on_audio_channel_closed = [this]() {
+        if (voice_session_suspended_.load() || exploration_music_active_.load()) return;
         Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
         SetMusicPlayback(false);
         auto display = Board::GetInstance().GetDisplay();
@@ -757,16 +773,20 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
     if (websocket_protocol != nullptr) {
         websocket_protocol->OnAudioChannelClosedWithToken(
             [this, on_audio_channel_closed](std::weak_ptr<void> channel_token) {
-                Schedule([channel_token, on_audio_channel_closed]() {
-                    // A new attempt or protocol teardown invalidates this close.
-                    if (!channel_token.expired()) {
+                const auto session = audio_session_generation_.load();
+                Schedule([this, session, channel_token, on_audio_channel_closed]() {
+                    // Preserve the transport token and reject pre-exploration work.
+                    if (!channel_token.expired() && session == audio_session_generation_.load()) {
                         on_audio_channel_closed();
                     }
                 });
             });
     } else {
         protocol_->OnAudioChannelClosed([this, on_audio_channel_closed]() {
-            Schedule(std::function<void()>(on_audio_channel_closed));
+            const auto session = audio_session_generation_.load();
+            Schedule([this, session, on_audio_channel_closed]() {
+                if (session == audio_session_generation_.load()) on_audio_channel_closed();
+            });
         });
     }
 
@@ -777,13 +797,19 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
             ESP_LOGW(TAG, "Incoming JSON message has no type");
             return;
         }
+        const auto session = audio_session_generation_.load();
+        const bool voice_message = strcmp(type->valuestring, "tts") == 0 ||
+            strcmp(type->valuestring, "stt") == 0 || strcmp(type->valuestring, "llm") == 0;
+        if (voice_message && (IsVoiceInputBlocked() || voice_session_suspended_.load())) return;
         if (strcmp(type->valuestring, "tts") == 0) {
             auto state = cJSON_GetObjectItem(root, "state");
             if (!cJSON_IsString(state)) {
                 return;
             }
             if (strcmp(state->valuestring, "start") == 0) {
-                Schedule([this]() {
+                Schedule([this, session]() {
+                    if (session != audio_session_generation_.load() || IsVoiceInputBlocked() ||
+                        voice_session_suspended_.load()) return;
                     if (music_end_pending_) {
                         SetMusicPlayback(false);
                     }
@@ -795,7 +821,9 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
                     }
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
-                Schedule([this]() {
+                Schedule([this, session]() {
+                    if (session != audio_session_generation_.load() || IsVoiceInputBlocked() ||
+                        voice_session_suspended_.load()) return;
                     if (music_playing_) {
                         music_end_pending_ = true;
                         if (audio_service_.IsPlaybackIdle()) {
@@ -819,8 +847,10 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
                         glyphs.clear();
                     }
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
-                    Schedule([this, display, message = std::string(text->valuestring),
+                    Schedule([this, display, session, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        if (session != audio_session_generation_.load() || IsVoiceInputBlocked() ||
+                            voice_session_suspended_.load()) return;
                         if (HandleMusicText(message)) {
                             return;
                         }
@@ -838,8 +868,10 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
                     glyphs.clear();
                 }
                 ESP_LOGI(TAG, ">> %s", text->valuestring);
-                Schedule([display, message = std::string(text->valuestring),
+                Schedule([this, display, session, message = std::string(text->valuestring),
                           glyphs = std::move(glyphs), bpp]() {
+                    if (session != audio_session_generation_.load() || IsVoiceInputBlocked() ||
+                        voice_session_suspended_.load()) return;
                     display->AddTextGlyphs(glyphs, bpp);
                     display->SetChatMessage("user", message.c_str());
                 });
@@ -847,7 +879,9 @@ void Application::InitializeProtocol(bool allow_cached_protocol) {
         } else if (strcmp(type->valuestring, "llm") == 0) {
             auto emotion = cJSON_GetObjectItem(root, "emotion");
             if (cJSON_IsString(emotion)) {
-                Schedule([this, display, emotion_str = std::string(emotion->valuestring)]() {
+                Schedule([this, display, session, emotion_str = std::string(emotion->valuestring)]() {
+                    if (session != audio_session_generation_.load() || IsVoiceInputBlocked() ||
+                        voice_session_suspended_.load()) return;
                     display->SetEmotion(emotion_str.c_str());
                     // C3 小车移植：AI 表情 → 装饰电机动作（happy 小跑/sad 后撤/angry 后撤前冲）
                     //   ⚠️ 必须让位给语音/MCP 下发的动作：HandleMotorActionForEmotion
@@ -968,7 +1002,43 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+#ifdef CONFIG_BOARD_TYPE_S3_ROBOT_V2
+void Application::HandleConversationKey(DeviceState pressed_state) {
+    if (IsVoiceInputBlocked() || perf_control_.load() || perf_stream_.load()) return;
+    const auto state = GetDeviceState();
+    if (pressed_state == kDeviceStateConnecting || pressed_state == kDeviceStateListening) {
+        // A synchronous open may have finished or failed since the ADC task saw this press.
+        if (state != kDeviceStateConnecting && state != kDeviceStateListening &&
+            state != kDeviceStateSpeaking && state != kDeviceStateIdle) return;
+        pending_audio_channel_open_ = false;
+        pending_listening_start_ = false;
+        play_popup_on_listening_ = false;
+        voice_session_suspended_.store(true);
+        ++audio_session_generation_;
+        SetMusicPlayback(false);
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.ResetDecoder();
+        if (protocol_) protocol_->CloseAudioChannel(protocol_->IsAudioChannelOpened());
+        xEventGroupClearBits(event_group_, MAIN_EVENT_ERROR);
+        Board::GetInstance().SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
+        SetDeviceState(kDeviceStateIdle);
+        ESP_LOGI(TAG, "Conversation key: return to idle clock");
+        return;
+    }
+    if (pressed_state != state || !protocol_) return;
+    if (state == kDeviceStateIdle) {
+        HandleToggleChatEvent();  // Run the normal local wake path synchronously on the main task.
+    } else if (state == kDeviceStateSpeaking) {
+        AbortSpeaking(kAbortReasonNone);
+        play_popup_on_listening_ = true;
+        SetListeningMode(GetDefaultListeningMode());
+        audio_service_.ResetDecoder();  // Discard buffered speech when the key interrupts playback.
+    }
+}
+#endif
+
 void Application::HandleToggleChatEvent() {
+    if (IsVoiceInputBlocked()) return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateActivating) {
@@ -1009,7 +1079,7 @@ void Application::HandleToggleChatEvent() {
 
     if (state == kDeviceStateIdle) {
         ListeningMode mode = GetDefaultListeningMode();
-        if (!protocol_->IsAudioChannelOpened()) {
+        if (voice_session_suspended_.load() || !protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this, mode]() { ContinueOpenAudioChannel(mode); });
@@ -1024,6 +1094,7 @@ void Application::HandleToggleChatEvent() {
 }
 
 void Application::ContinueOpenAudioChannel(ListeningMode mode) {
+    if (IsVoiceInputBlocked()) return;
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
         pending_audio_channel_open_ = false;
@@ -1044,6 +1115,12 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
         return;
     }
 
+    if (voice_session_suspended_.load()) {
+        // Do not reuse the old socket if its deferred exploration close is pending.
+        if (protocol_->IsAudioChannelOpened()) protocol_->CloseAudioChannel();
+        ++audio_session_generation_;
+        voice_session_suspended_.store(false);
+    }
     // Switch to performance mode before connecting to reduce latency
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -1061,6 +1138,7 @@ void Application::ContinueOpenAudioChannel(ListeningMode mode) {
 }
 
 void Application::HandleStartListeningEvent() {
+    if (IsVoiceInputBlocked()) return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateActivating) {
@@ -1078,7 +1156,7 @@ void Application::HandleStartListeningEvent() {
     }
 
     if (state == kDeviceStateIdle) {
-        if (!protocol_->IsAudioChannelOpened()) {
+        if (voice_session_suspended_.load() || !protocol_->IsAudioChannelOpened()) {
             SetDeviceState(kDeviceStateConnecting);
             // Schedule to let the state change be processed first (UI update)
             Schedule([this]() { ContinueOpenAudioChannel(kListeningModeManualStop); });
@@ -1092,6 +1170,7 @@ void Application::HandleStartListeningEvent() {
 }
 
 void Application::HandleStopListeningEvent() {
+    if (IsVoiceInputBlocked()) return;
     auto state = GetDeviceState();
 
     if (state == kDeviceStateAudioTesting) {
@@ -1107,13 +1186,28 @@ void Application::HandleStopListeningEvent() {
 }
 
 void Application::HandleWakeWordDetectedEvent() {
-    if (idle_sound_active_) return;
+    if (idle_sound_active_ || perf_active_.load()) return;
+    const auto wake_word = audio_service_.GetLastWakeWord();
+#ifdef CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    OnRobotExplorationWakeWord();
+#endif
+    if (green_follow_desired_.load() || green_follow_active_.load()) {
+        // The board stops its runner in the callback above; release the app-side
+        // exclusive state synchronously before beginning the cloud wake session.
+        SetGreenFollowActive(false);
+        EndGreenFollowOnMainTask();
+    }
+    // Fence the worker even when its initial music update has not run yet.
+    ++exploration_wake_generation_;
+    if (exploration_music_active_.load()) {
+        // Stop synchronously: a queued stop could otherwise reset the new dialog.
+        ApplyExplorationMusic({});
+    }
     if (!protocol_) {
         return;
     }
 
     auto state = GetDeviceState();
-    auto wake_word = audio_service_.GetLastWakeWord();
     ESP_LOGI(TAG, "Wake word detected: %s (state: %d)", wake_word.c_str(), (int)state);
 
     if (state == kDeviceStateIdle) {
@@ -1142,6 +1236,7 @@ void Application::HandleWakeWordDetectedEvent() {
 }
 
 void Application::BeginWakeWordInvoke(const std::string& wake_word) {
+    if (IsVoiceInputBlocked() || !protocol_) return;
     // Must run in the main task with the device in idle state
     audio_service_.EncodeWakeWord();
 
@@ -1155,7 +1250,7 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
         return;
     }
 
-    if (!protocol_->IsAudioChannelOpened()) {
+    if (voice_session_suspended_.load() || !protocol_->IsAudioChannelOpened()) {
         // Schedule to let the state change be processed first (UI update),
         // then continue with OpenAudioChannel which may block for ~1 second
         Schedule([this, wake_word]() { ContinueWakeWordInvoke(wake_word); });
@@ -1166,11 +1261,18 @@ void Application::BeginWakeWordInvoke(const std::string& wake_word) {
 }
 
 void Application::ContinueWakeWordInvoke(const std::string& wake_word) {
+    if (IsVoiceInputBlocked() || !protocol_) return;
     // Check state again in case it was changed during scheduling
     if (GetDeviceState() != kDeviceStateConnecting) {
         return;
     }
 
+    if (voice_session_suspended_.load()) {
+        // Do not reuse the old socket if its deferred exploration close is pending.
+        if (protocol_->IsAudioChannelOpened()) protocol_->CloseAudioChannel();
+        ++audio_session_generation_;
+        voice_session_suspended_.store(false);
+    }
     // Switch to performance mode before connecting to reduce latency
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::PERFORMANCE);
@@ -1220,6 +1322,17 @@ void Application::HandleStateChangedEvent() {
     if (new_state != kDeviceStateSpeaking && new_state != kDeviceStateListening &&
         !(new_state == kDeviceStateIdle && music_end_pending_)) {
         SetMusicPlayback(false);
+    }
+
+    if (IsVoiceInputBlocked()) {
+        pending_listening_start_ = false;
+        pending_audio_channel_open_ = false;
+        play_popup_on_listening_ = false;
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.SetExclusiveWakeWordDetection(
+            (exploration_music_active_.load() || green_follow_active_.load() ||
+             green_follow_desired_.load()) && !perf_active_.load());
+        return;
     }
 
     switch (new_state) {
@@ -1283,7 +1396,8 @@ void Application::HandleStateChangedEvent() {
 void Application::StartListeningAudio() {
     // Runs in the main loop, either directly from HandleStateChangedEvent or
     // deferred via MAIN_EVENT_PLAYBACK_DRAINED once the playback queue drains.
-    if (GetDeviceState() != kDeviceStateListening) {
+    if (IsVoiceInputBlocked() || voice_session_suspended_.load() || !protocol_ ||
+        GetDeviceState() != kDeviceStateListening) {
         return;
     }
 
@@ -1301,6 +1415,10 @@ void Application::StartListeningAudio() {
 }
 
 void Application::ConfigureWakeWordForListening() {
+    if (IsVoiceInputBlocked() || voice_session_suspended_.load()) {
+        audio_service_.EnableWakeWordDetection(false);
+        return;
+    }
 #ifdef CONFIG_WAKE_WORD_DETECTION_IN_LISTENING
     // Enable wake word detection in listening mode (configured via Kconfig)
     audio_service_.EnableWakeWordDetection(audio_service_.IsAfeWakeWord());
@@ -1377,7 +1495,10 @@ bool Application::HandleMusicText(const std::string& text) {
 
 void Application::UpdateMusicInfo(const std::string& title, bool playing,
                                   const std::string& lyric) {
-    Schedule([this, title, playing, lyric]() {
+    const auto session = audio_session_generation_.load();
+    Schedule([this, session, title, playing, lyric]() {
+        if (session != audio_session_generation_.load() || exploration_music_active_.load() ||
+            voice_session_suspended_.load()) return;
         SetMusicPlayback(playing);
         if (!playing) {
             return;
@@ -1412,63 +1533,182 @@ extern "C" void MarkMotorBusyForApp(uint32_t duration_ms) {
     Application::GetInstance().MarkExternalMotorBusy(duration_ms);
 }
 
+void Application::SetGreenFollowActive(bool active) {
+    green_follow_desired_.store(active);
+    green_follow_ready_.store(false);
+    const auto generation = green_follow_generation_.fetch_add(1) + 1;
+    Schedule([this, active, generation]() {
+        if (generation != green_follow_generation_.load() ||
+            active != green_follow_desired_.load()) {
+            return;
+        }
+        if (active) {
+            BeginGreenFollowOnMainTask(generation);
+        } else {
+            EndGreenFollowOnMainTask();
+        }
+    });
+}
+
+bool Application::BeginGreenFollow() {
+    if (green_follow_active_.load() && green_follow_ready_.load() &&
+        !perf_active_.load() && !perf_control_.load() && !perf_stream_.load() &&
+        !exploration_music_active_.load()) {
+        // A stop request may have queued a deferred exit. A new start must revive
+        // the desired state and fence that older exit before reusing this session.
+        green_follow_desired_.store(true);
+        green_follow_generation_.fetch_add(1);
+        return true;
+    }
+    green_follow_desired_.store(true);
+    green_follow_ready_.store(false);
+    const auto generation = green_follow_generation_.fetch_add(1) + 1;
+    return BeginGreenFollowOnMainTask(generation);
+}
+
+bool Application::BeginGreenFollowOnMainTask(uint32_t generation) {
+    if (generation != green_follow_generation_.load() || !green_follow_desired_.load()) return false;
+    if (perf_active_.load() || perf_control_.load() || perf_stream_.load() ||
+        exploration_music_active_.load()) {
+        green_follow_desired_.store(false);
+        ESP_LOGW(TAG, "Green follow rejected: performance/exploration audio owns the device");
+        return false;
+    }
+    if (green_follow_active_.load() && green_follow_ready_.load()) return true;
+    const auto state = GetDeviceState();
+    if (state != kDeviceStateIdle && state != kDeviceStateConnecting &&
+        state != kDeviceStateListening && state != kDeviceStateSpeaking) {
+        green_follow_desired_.store(false);
+        ESP_LOGW(TAG, "Green follow rejected in device state %d", static_cast<int>(state));
+        return false;
+    }
+
+    green_follow_active_.store(true);
+    voice_session_suspended_.store(true);
+    ++audio_session_generation_;
+    pending_listening_start_ = false;
+    pending_audio_channel_open_ = false;
+    play_popup_on_listening_ = false;
+    idle_sound_active_ = false;
+    idle_sound_drained_ms_ = -1;
+    music_name_pending_ = false;
+    music_end_pending_ = false;
+    SetMusicPlayback(false);
+    audio_service_.EnableAudioMonitor(false);
+    audio_service_.EnableVoiceProcessing(false);
+    audio_service_.SetExclusivePlayback(true);
+    audio_service_.SetExclusiveWakeWordDetection(true);
+    while (audio_service_.PopPacketFromSendQueue()) {}
+    xEventGroupClearBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED |
+        MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_TOGGLE_CHAT |
+        MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_SEND_AUDIO);
+
+    const auto current_state = GetDeviceState();
+    if (current_state == kDeviceStateListening && protocol_) {
+        protocol_->SendStopListening();
+    } else if (current_state == kDeviceStateSpeaking && protocol_) {
+        protocol_->SendAbortSpeaking(kAbortReasonNone);
+    }
+    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->CloseAudioChannel();
+    }
+    SetDeviceState(kDeviceStateIdle);
+    if (generation != green_follow_generation_.load() ||
+        !green_follow_desired_.load() || perf_active_.load() ||
+        exploration_music_active_.load()) {
+        EndGreenFollowOnMainTask();
+        return false;
+    }
+
+    green_follow_ready_.store(true);
+    if (generation != green_follow_generation_.load() ||
+        !green_follow_desired_.load() || perf_active_.load() ||
+        exploration_music_active_.load()) {
+        EndGreenFollowOnMainTask();
+        return false;
+    }
+    ESP_LOGI(TAG, "Green follow ready: cloud voice stopped, local wake retained");
+    return true;
+}
+
+void Application::EndGreenFollowOnMainTask() {
+    green_follow_ready_.store(false);
+    if (!green_follow_active_.exchange(false)) return;
+
+    if (exploration_music_active_.load()) {
+        audio_service_.SetExclusivePlayback(true);
+        audio_service_.SetExclusiveWakeWordDetection(!perf_active_.load());
+        return;
+    }
+    audio_service_.SetExclusiveWakeWordDetection(false);
+    audio_service_.SetExclusivePlayback(false);
+    SetDeviceState(kDeviceStateIdle);
+    // Idle -> idle has no state event; restore the ordinary wake policy now.
+    HandleStateChangedEvent();
+    auto display = Board::GetInstance().GetDisplay();
+    if (display != nullptr) display->SetAnimatedEmotionMode(perf_active_.load());
+    ESP_LOGI(TAG, "Green follow exited: wake word %s",
+             perf_active_.load() ? "off (performance mode)" : "restored");
+}
+
 // ── 图传/遥控性能模式（2026-11-09）────────────────────────────────────
 //   用户反馈："图传模式下还在保持可唤醒状态，应该关闭所有占用、优先图传流畅。"
 //   两路来源：网页控制模式(control_enter/exit) + MJPEG 流客户端上下线。
 void Application::NotifyControlMode(bool on) {
     perf_control_.store(on);
-    UpdatePerformanceMode();
+    xEventGroupSetBits(event_group_, MAIN_EVENT_PERFORMANCE_CHANGED);
 }
 
 void Application::NotifyVideoStream(bool on) {
     perf_stream_.store(on);
-    UpdatePerformanceMode();
+    xEventGroupSetBits(event_group_, MAIN_EVENT_PERFORMANCE_CHANGED);
 }
 
 void Application::UpdatePerformanceMode() {
     const bool want = perf_control_.load() || perf_stream_.load();
-    if (want == perf_active_.load()) return;
+    if (want == perf_active_.load())
+        return;
     perf_active_.store(want);
 #ifdef CONFIG_BOARD_TYPE_S3_ROBOT_V2
     OnRobotPerformanceMode(want);
 #endif
+    if (want && (green_follow_desired_.load() || green_follow_active_.load())) {
+        SetGreenFollowActive(false);
+    }
 
     if (want) {
         ESP_LOGW(TAG, "进入图传/遥控模式：关唤醒词 + 关语音处理，CPU/I2S 全让给图传");
         // 音频引擎的两路开关注释见 AudioService：idle 只需要唤醒词，
         //   voice processing 与唤醒词同时开会抢麦克风、共用重采样器。
         audio_service_.EnableVoiceProcessing(false);
-        audio_service_.EnableWakeWordDetection(false);
-        // 关通道/回 idle 必须在主循环做（protocol_ 不是线程安全的），
-        //   httpd 任务里只能 Schedule 排队。
-        Schedule([this]() {
-            if (GetDeviceState() != kDeviceStateIdle) {
-                AbortSpeaking(kAbortReasonNone);
-                if (protocol_ != nullptr && protocol_->IsAudioChannelOpened()) {
-                    protocol_->CloseAudioChannel();
-                }
-                SetDeviceState(kDeviceStateIdle);
+        audio_service_.SetExclusiveWakeWordDetection(false);
+        // Apply the complete transition on the main task so another source cannot
+        // restore wake detection between publishing perf_active_ and disabling audio.
+        if (!exploration_music_active_.load() && GetDeviceState() != kDeviceStateIdle) {
+            AbortSpeaking(kAbortReasonNone);
+            if (protocol_ != nullptr && protocol_->IsAudioChannelOpened()) {
+                protocol_->CloseAudioChannel();
             }
-            // 屏幕切表情（2026-11-10 用户要求：进图传/控制页显示表情，退出回时钟）
-            //   ⚠️ 必须放在 SetDeviceState(idle) **之后**：idle 的状态监听器会把
-            //      animated_mode_ 置回 false（→ 时钟），写在前面会被它盖掉。
-            //   ⚠️ CarOledDisplay 的 ShowClock() 是空实现，唯一开关就是这个函数。
-            auto display = Board::GetInstance().GetDisplay();
-            if (display != nullptr) {
-                display->SetAnimatedEmotionMode(true);
-            }
-        });
+            SetDeviceState(kDeviceStateIdle);
+        }
+        auto display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->SetAnimatedEmotionMode(true);
+        }
     } else {
         ESP_LOGW(TAG, "退出图传/遥控模式：恢复唤醒词");
-        // 退出 → 回待机时钟（同样走主循环，避免和状态机抢）
-        Schedule([this]() {
-            if (GetDeviceState() != kDeviceStateIdle || perf_active_.load()) return;
-            if (!idle_sound_active_) audio_service_.EnableWakeWordDetection(true);
-            auto display = Board::GetInstance().GetDisplay();
-            if (display != nullptr) {
-                display->SetAnimatedEmotionMode(false);
-            }
-        });
+        if (GetDeviceState() != kDeviceStateIdle)
+            return;
+        if (exploration_music_active_.load()) {
+            audio_service_.SetExclusiveWakeWordDetection(true);
+            return;
+        }
+        if (!idle_sound_active_)
+            audio_service_.EnableWakeWordDetection(true);
+        auto display = Board::GetInstance().GetDisplay();
+        if (display != nullptr) {
+            display->SetAnimatedEmotionMode(false);
+        }
     }
 }
 
@@ -1478,7 +1718,9 @@ extern "C" void OnControlModeChange(bool enable) {
 }
 
 // cam_stream.cc 调用：MJPEG 流客户端 0→1 / 1→0
+extern "C" void StopBoardGreenFollow() __attribute__((weak));
 extern "C" void OnVideoStreamActive(bool active) {
+    if (active && StopBoardGreenFollow) StopBoardGreenFollow();
     Application::GetInstance().NotifyVideoStream(active);
 }
 
@@ -1492,6 +1734,7 @@ void Application::EnableAudioMonitor(bool enable) {
 }
 
 void Application::SetListeningMode(ListeningMode mode) {
+    if (IsVoiceInputBlocked() || voice_session_suspended_.load()) return;
     listening_mode_ = mode;
     SetDeviceState(kDeviceStateListening);
 }
@@ -1570,29 +1813,41 @@ bool Application::UpgradeFirmware(const std::string& url, const std::string& ver
 }
 
 void Application::WakeWordInvoke(const std::string& wake_word) {
-    if (!protocol_) {
+    if (IsVoiceInputBlocked() || !protocol_) {
         return;
     }
 
     auto state = GetDeviceState();
+    const auto session = audio_session_generation_.load();
 
     if (state == kDeviceStateIdle) {
         // May be called from outside the main task (e.g. board button
         // callbacks), so schedule the invocation instead of running it here
-        Schedule([this, wake_word]() {
+        Schedule([this, session, wake_word]() {
+            if (session != audio_session_generation_.load() || IsVoiceInputBlocked()) return;
             if (GetDeviceState() == kDeviceStateIdle) {
                 BeginWakeWordInvoke(wake_word);
             }
         });
     } else if (state == kDeviceStateSpeaking) {
-        Schedule([this]() { AbortSpeaking(kAbortReasonNone); });
+        Schedule([this, session]() {
+            if (session == audio_session_generation_.load() && !IsVoiceInputBlocked())
+                AbortSpeaking(kAbortReasonNone);
+        });
     } else if (state == kDeviceStateListening) {
-        Schedule([this]() {
+        Schedule([this, session]() {
+            if (session != audio_session_generation_.load() || IsVoiceInputBlocked()) return;
             if (protocol_) {
                 protocol_->CloseAudioChannel();
             }
         });
     }
+}
+
+bool Application::CanEnterIdlePowerSave() {
+    return !music_playing_ && !idle_sound_active_ && !exploration_music_active_.load() &&
+           !perf_control_.load() && !perf_stream_.load() && !IsExternalMotorBusy() &&
+           CanEnterSleepMode();
 }
 
 bool Application::CanEnterSleepMode() {
@@ -1655,10 +1910,94 @@ void Application::SetAecMode(AecMode mode) {
     });
 }
 
+void Application::ScheduleExplorationAudioClose(uint32_t generation) {
+    // MCP ReplyResult queues its send after SetExplorationMusic. One more FIFO
+    // turn lets that send run before closing the voice transport. The generation
+    // also cancels closes from a stop/restart or an explicit new voice session.
+    Schedule([this, generation]() {
+        if (generation == audio_session_generation_.load() && protocol_ &&
+            protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+        }
+    });
+}
+
+void Application::SetExplorationMusic(std::string_view sound) {
+    const auto wake_generation = exploration_wake_generation_.load();
+    Schedule([this, sound, wake_generation]() {
+        if (wake_generation != exploration_wake_generation_.load()) return;
+        ApplyExplorationMusic(sound);
+    });
+}
+
+void Application::ApplyExplorationMusic(std::string_view sound) {
+    if (!sound.empty()) {
+        if (exploration_music_active_.load()) {
+            audio_service_.SetLoopingSound(sound);
+            return;
+        }
+        const auto state = GetDeviceState();
+        if (state != kDeviceStateIdle && state != kDeviceStateConnecting &&
+            state != kDeviceStateListening && state != kDeviceStateSpeaking) {
+            return;
+        }
+        exploration_music_active_.store(true);
+        voice_session_suspended_.store(true);
+        const auto generation = ++audio_session_generation_;
+        pending_listening_start_ = false;
+        pending_audio_channel_open_ = false;
+        play_popup_on_listening_ = false;
+        idle_sound_active_ = false;
+        idle_sound_drained_ms_ = -1;
+        aborted_ = true;
+        SetMusicPlayback(false);
+        music_name_pending_ = false;
+        music_end_pending_ = false;
+        audio_service_.SetExclusivePlayback(true);
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableWakeWordDetection(false);
+        audio_service_.EnableAudioMonitor(false);
+        while (audio_service_.PopPacketFromSendQueue()) {}
+        xEventGroupClearBits(event_group_, MAIN_EVENT_WAKE_WORD_DETECTED |
+            MAIN_EVENT_START_LISTENING | MAIN_EVENT_STOP_LISTENING | MAIN_EVENT_TOGGLE_CHAT |
+            MAIN_EVENT_PLAYBACK_DRAINED | MAIN_EVENT_SEND_AUDIO);
+        audio_service_.SetLoopingSound(sound);
+        audio_service_.EnableLoopingSoundPlayback(true);
+        SetDeviceState(kDeviceStateIdle);
+        auto display = Board::GetInstance().GetDisplay();
+        display->SetSpeaking(false);
+        display->SetMusicMode(false);
+        display->SetSongName("");
+        // Text mode takes priority over faces, even when animation is enabled.
+        display->SetChatTextMode(false);
+        display->SetAnimatedEmotionMode(true);
+        audio_service_.SetExclusiveWakeWordDetection(!perf_active_.load());
+        ESP_LOGI(TAG, "Exploration music enter: ASR off, wake word %s",
+                 perf_active_.load() ? "off (control/stream)" : "ready");
+        ScheduleExplorationAudioClose(generation);
+        return;
+    }
+    if (!exploration_music_active_.load()) return;
+    const auto generation = ++audio_session_generation_;
+    audio_service_.SetExclusiveWakeWordDetection(false);
+    audio_service_.EnableLoopingSoundPlayback(false);
+    audio_service_.SetLoopingSound({});
+    audio_service_.SetExclusivePlayback(false);
+    exploration_music_active_.store(false);
+    SetDeviceState(kDeviceStateIdle);
+    // An idle -> idle transition emits no state event. Apply the policy now.
+    HandleStateChangedEvent();
+    Board::GetInstance().GetDisplay()->SetAnimatedEmotionMode(perf_active_.load());
+    // A stop may precede the deferred enter close in the same task batch.
+    ScheduleExplorationAudioClose(generation);
+    ESP_LOGI(TAG, "Exploration music exclusive exit: wake word %s",
+             perf_active_.load() ? "off (control/stream)" : "restored");
+}
+
 void Application::PlaySound(const std::string_view& sound) { audio_service_.PlaySound(sound); }
 
 void Application::PlayIdleSound(const std::string_view& sound) {
-    if (GetDeviceState() != kDeviceStateIdle || music_playing_ || perf_active_.load() ||
+    if (GetDeviceState() != kDeviceStateIdle || music_playing_ || IsVoiceInputBlocked() ||
         idle_sound_active_ || !audio_service_.IsPlaybackIdle()) {
         return;
     }

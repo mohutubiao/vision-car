@@ -55,6 +55,11 @@ private:
 
     SemaphoreHandle_t lock_ = nullptr;
     esp_timer_handle_t refresh_timer_ = nullptr;
+    // Owned by lock_; sleeping retains a 1s wake check instead of animation ticks.
+    bool idle_power_save_ = false;
+    uint64_t refresh_period_us_ = 60 * 1000;
+    bool HasCriticalUi() const;
+    bool ApplyIdlePowerSave(bool enabled);  // Caller holds lock_.
     // 刷屏任务：esp_timer 回调只负责 notify，真正的 I2C 传输（~23ms 阻塞）在
     //   低优先级任务里做，避免高优先级 timer 任务把音频/唤醒词按在地上摩擦。
     TaskHandle_t refresh_task_ = nullptr;
@@ -236,6 +241,9 @@ private:
     void DrawRoundRectFill(int x, int y, int w, int h, int r, bool on = true);  // 实心圆角矩形
     void DrawTriangleFill(int x0,int y0,int x1,int y1,int x2,int y2, bool on = true);  // 实心三角形（眼皮）
     void PushFrame();        // framebuffer → SSD1306
+    // Caller holds lock_ for panel setup and renderer cache invalidation.
+    bool InitializePanel(esp_lcd_panel_handle_t panel);
+    void InvalidatePanelFrame();
 
     static void RefreshTimerCb(void* arg);
 
@@ -247,6 +255,12 @@ public:
     CarOledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                 int width, int height, bool mirror_x, bool mirror_y);
     ~CarOledDisplay();
+
+    // Main-task board polling: true means idle-eligible AND panel/timer state applied.
+    // Critical UI wakes/refuses sleep and returns false even for enabled=false, so
+    // the board restarts its idle interval. Errors are retryable (100ms lock wait).
+    // Keeps panel/bus/UI alive; critical UI can wake independently of board polling.
+    bool SetIdlePowerSave(bool enabled);
 
     // 主动刷新（外部也可以调，比如 NTP 同步后）
     void ForceRefresh() { dirty_ = true; }
@@ -308,9 +322,15 @@ public:
     void RenderMusic();                             // 歌名、真实频谱、收到的歌词
     void RenderTick();                              // 统一渲染入口（timer + 主循环）
 
-    // 运行期补挂屏幕：开机时 0x3C 没 ACK → 先用 nullptr 占位，之后线/供电恢复
-    //   （或用户重新插好）由板级 recovery 任务调这个函数接管，不需要重启。
-    void AttachPanel(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel);
+    // Reinitialize an existing panel in place; preserves UI content and shared I2C.
+    // Returns true after panel setup succeeds and a full frame is queued for refresh.
+    // Without a reset GPIO, this cannot hardware-reset or power-cycle the OLED.
+    bool ReinitializePanel();
+
+    // Attach new caller-owned candidate handles to an empty display after checked setup.
+    // Success borrows both handles until detached; caller must keep them alive.
+    // Failure leaves display state unchanged; caller may delete the candidates.
+    bool AttachPanel(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel);
     // 换屏/重建前先摘掉：避免渲染线程继续往已释放的 panel 写
     void DetachPanel();
     // 面板是否需要用重建：panel 为空（没挂上）或连续推送失败过多（花屏/掉线）

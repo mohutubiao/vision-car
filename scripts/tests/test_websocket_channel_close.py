@@ -41,10 +41,144 @@ class WebsocketChannelCloseTests(unittest.TestCase):
         self.assertNotIn("this", self.disconnect)
         self.assertNotIn(".lock()", self.disconnect + self.registration)
         self.assertIn("else if (on_closed != nullptr)", self.disconnect)
-        self.assertIn("Schedule([channel_token, on_audio_channel_closed]()", self.registration)
-        self.assertIn("if (!channel_token.expired())", self.registration)
+        self.assertNotIn("websocket_protocol", self.registration.split("(", 1)[1])
+        self.assertIn("const auto session = audio_session_generation_.load();", self.registration)
+        self.assertIn("Schedule([this, session, channel_token, on_audio_channel_closed]()",
+                      self.registration)
+        self.assertIn("if (!channel_token.expired() && session == audio_session_generation_.load())",
+                      self.registration)
         data = between(self.ws, "websocket_->OnData(", "        if (binary) {")
         self.assertIn("if (channel_token.expired())", data)
+
+    def test_exploration_wake_cancels_pending_entry_and_old_close(self):
+        compiler = (os.environ.get("WEBSOCKET_CLOSE_CXX") or shutil.which("g++")
+                    or shutil.which("clang++"))
+        if not compiler:
+            self.skipTest("No host C++ compiler; set WEBSOCKET_CLOSE_CXX to g++/clang++")
+        # Execute the production accepted-wake prefix and FIFO source/close callbacks.
+        # Peripheral/audio effects are stubs; cancellation and ordering are real code.
+        wake = between(self.app, "void Application::HandleWakeWordDetectedEvent() {",
+                       "    if (!protocol_) {")
+        update = "void Application::SetExplorationMusic(" + between(
+            self.app, "void Application::SetExplorationMusic(",
+            "void Application::ApplyExplorationMusic(")
+        close = "void Application::ScheduleExplorationAudioClose(" + between(
+            self.app, "void Application::ScheduleExplorationAudioClose(",
+            "void Application::SetExplorationMusic(")
+        resume = "    if (voice_session_suspended_.load()) {" + between(
+            self.app.split("void Application::ContinueWakeWordInvoke(", 1)[1],
+            "    if (voice_session_suspended_.load()) {",
+            "    // Switch to performance mode")
+        harness = r'''
+#include <atomic>
+#include <cassert>
+#include <cstdint>
+#include <deque>
+#include <functional>
+#include <string>
+#include <string_view>
+#include <utility>
+#define CONFIG_BOARD_TYPE_S3_ROBOT_V2 1
+struct Protocol {
+    bool opened = true;
+    int closes = 0;
+    bool IsAudioChannelOpened() const { return opened; }
+    void CloseAudioChannel() { opened = false; ++closes; }
+};
+struct Audio {
+    std::string GetLastWakeWord() const { return "wake"; }
+};
+void OnRobotExplorationWakeWord();
+struct Application {
+    bool idle_sound_active_ = false;
+    std::atomic<bool> perf_active_{false}, exploration_music_active_{false};
+    std::atomic<bool> voice_session_suspended_{true};
+    std::atomic<uint32_t> exploration_wake_generation_{0}, audio_session_generation_{1};
+    Audio audio_service_;
+    Protocol owned_protocol;
+    Protocol* protocol_ = &owned_protocol;
+    std::deque<std::function<void()>> tasks;
+    bool worker = true;
+    bool enqueue_during_fence = false;
+    int entries = 0, stops = 0;
+    void Schedule(std::function<void()>&& f) { tasks.push_back(std::move(f)); }
+    void Drain() {
+        while (!tasks.empty()) {
+            auto f = std::move(tasks.front()); tasks.pop_front(); f();
+        }
+    }
+    void SetExplorationMusic(std::string_view);
+    void ScheduleExplorationAudioClose(uint32_t);
+    void ApplyExplorationMusic(std::string_view sound) {
+        exploration_music_active_ = !sound.empty();
+        ++audio_session_generation_;
+        if (sound.empty()) ++stops; else ++entries;
+        ScheduleExplorationAudioClose(audio_session_generation_.load());
+    }
+    void AcceptedWake() {
+@WAKE@
+        (void)wake_word;
+    }
+    void ResumeVoice() {
+@RESUME@
+        protocol_->opened = true; // Successful new channel open.
+    }
+};
+Application* current = nullptr;
+void OnRobotExplorationWakeWord() {
+    // Simulate a StartMusic finishing while Stop waits for the worker lock.
+    if (current->enqueue_during_fence) current->SetExplorationMusic("late-start");
+    current->worker = false;
+}
+@UPDATE@
+@CLOSE@
+int main() {
+    for (bool active : {false, true}) {
+        for (bool concurrent_start : {false, true}) {
+            Application app;
+            current = &app;
+            app.exploration_music_active_ = active;
+            app.enqueue_during_fence = concurrent_start;
+            app.SetExplorationMusic("pending-start");
+            app.SetExplorationMusic({});
+            app.ScheduleExplorationAudioClose(app.audio_session_generation_.load());
+            app.AcceptedWake();
+            assert(!app.worker);
+            assert(!app.exploration_music_active_);
+            assert(app.stops == (active ? 1 : 0));
+            app.ResumeVoice();
+            int closes = app.protocol_->closes;
+            app.Drain();
+            assert(app.entries == 0);
+            assert(!app.exploration_music_active_);
+            assert(app.protocol_->opened);
+            assert(app.protocol_->closes == closes);
+        }
+    }
+    Application perf;
+    current = &perf;
+    perf.perf_active_ = true;
+    perf.exploration_music_active_ = true;
+    perf.AcceptedWake();
+    assert(perf.worker && perf.exploration_music_active_);
+    assert(perf.exploration_wake_generation_ == 0 && perf.stops == 0);
+    Application normal;
+    current = &normal;
+    normal.SetExplorationMusic("start");
+    normal.Drain();
+    assert(normal.entries == 1); // Valid source updates still run without a wake.
+}
+'''
+        for marker, snippet in (("@WAKE@", wake), ("@UPDATE@", update),
+                                ("@CLOSE@", close), ("@RESUME@", resume)):
+            harness = harness.replace(marker, snippet)
+        with tempfile.TemporaryDirectory(prefix="exploration-wake-host-") as temp:
+            source = Path(temp) / "wake.cc"
+            binary = Path(temp) / ("wake.exe" if os.name == "nt" else "wake")
+            source.write_text(harness, encoding="utf-8")
+            subprocess.run([compiler, "-std=c++17", "-Wall", "-Wextra", "-Werror",
+                            str(source), "-o", str(binary)], cwd=temp, check=True)
+            subprocess.run([str(binary)], cwd=temp, check=True)
 
     def test_close_interleavings_with_production_callbacks(self):
         compiler = (os.environ.get("WEBSOCKET_CLOSE_CXX") or shutil.which("g++")
@@ -53,7 +187,9 @@ class WebsocketChannelCloseTests(unittest.TestCase):
             self.skipTest("No host C++ compiler; set WEBSOCKET_CLOSE_CXX to g++/clang++")
         # Compile actual callback/attempt/teardown snippets, not a rewritten token model.
         harness = r'''
+#include <atomic>
 #include <cassert>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <utility>
@@ -83,6 +219,7 @@ struct WebsocketProtocol {
     }
 };
 struct Application {
+    std::atomic<uint32_t> audio_session_generation_{0};
     std::vector<std::function<void()>> queue;
     int closed = 0;
     void Schedule(std::function<void()>&& callback) { queue.push_back(std::move(callback)); }
@@ -112,6 +249,13 @@ int main() {
     protocol->websocket_->close();       // Genuine current close, even before hello.
     app.Drain();
     assert(app.closed == 1);
+    protocol->websocket_->close();       // Valid token, but queued in the previous app session.
+    ++app.audio_session_generation_;
+    app.Drain();
+    assert(app.closed == 1);
+    protocol->websocket_->close();       // Same transport callback captures the new session.
+    app.Drain();
+    assert(app.closed == 2);
     protocol->Open();
     protocol->websocket_->close();       // Current close queued, then destruction.
     auto destroyed_close = protocol->websocket_->close;
@@ -122,10 +266,10 @@ int main() {
     app.Drain();
     destroyed_close();                  // Must not dereference destroyed protocol.
     app.Drain();
-    assert(app.closed == 1);
+    assert(app.closed == 2);
     replacement->websocket_->close();
     app.Drain();
-    assert(app.closed == 2);
+    assert(app.closed == 3);
     int fallback = 0;
     WebsocketProtocol legacy;
     legacy.on_audio_channel_closed_ = [&]() { ++fallback; };
@@ -136,7 +280,7 @@ int main() {
     replacement->Open();
     replacement->websocket_->close();
     app.Drain();
-    assert(app.closed == 3 && fallback == 1);  // No duplicate token/base notification.
+    assert(app.closed == 4 && fallback == 1);  // No duplicate token/base notification.
 }
 '''
         for marker, snippet in (("@ATTEMPT@", self.attempt),
