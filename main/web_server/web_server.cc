@@ -35,8 +35,13 @@ static const char *TAG = "WebServer";
 #include <esp_system.h>
 #include <esp_timer.h>
 #include <algorithm>
+#include <new>
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+#include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
+#endif
 #include <lwip/sockets.h>
 #include <stdlib.h>
 
@@ -79,6 +84,175 @@ esp_err_t SendUnsupported(httpd_req_t* req, const char* feature) {
 }
 }  // namespace
 
+
+// Optional board bridge. Weak references keep unsupported boards linkable.
+extern "C" bool StartBoardGreenFollow(int duration_s, bool observe_only) __attribute__((weak));
+extern "C" void StopBoardGreenFollow() __attribute__((weak));
+extern "C" const char* GetBoardGreenFollowState() __attribute__((weak));
+
+namespace {
+std::mutex green_follow_admission_mutex;
+
+void StopBoardGreenFollowIfSupported() {
+    if (StopBoardGreenFollow) StopBoardGreenFollow();
+}
+}  // namespace
+
+namespace {
+esp_err_t FollowError(httpd_req_t* req, const char* status, const char* body,
+                      bool close_connection = false) {
+    httpd_resp_set_status(req, status);
+    if (close_connection) httpd_resp_set_hdr(req, "Connection", "close");
+    const esp_err_t result = httpd_resp_sendstr(req, body);
+    // A rejected/incomplete body must never become the next keep-alive request.
+    return close_connection ? ESP_FAIL : result;
+}
+
+// cJSON accepts some non-JSON number forms and raw control characters. Reject
+// these before schema validation; the command has no string values or NUL keys.
+bool FollowJsonLexemes(const char* text) {
+    const char* p = text;
+    while (*p) {
+        if (*p == '"') {
+            ++p;
+            while (*p && *p != '"') {
+                if (static_cast<unsigned char>(*p) < 0x20) return false;
+                if (*p == '\\') {
+                    ++p;
+                    if (!*p || strncmp(p, "u0000", 5) == 0) return false;
+                }
+                ++p;
+            }
+            if (!*p) return false;
+            ++p;
+        } else if (*p == '-' || (*p >= '0' && *p <= '9')) {
+            if (*p == '-') ++p;
+            if (*p == '0') ++p;
+            else {
+                if (*p < '1' || *p > '9') return false;
+                while (*p >= '0' && *p <= '9') ++p;
+            }
+            if (*p == '.') {
+                ++p;
+                if (*p < '0' || *p > '9') return false;
+                while (*p >= '0' && *p <= '9') ++p;
+            }
+            if (*p == 'e' || *p == 'E') {
+                ++p;
+                if (*p == '+' || *p == '-') ++p;
+                if (*p < '0' || *p > '9') return false;
+                while (*p >= '0' && *p <= '9') ++p;
+            }
+            if (*p && *p != ',' && *p != '}' && *p != ' ' && *p != '\t' &&
+                *p != '\r' && *p != '\n') return false;
+        } else {
+            if (static_cast<unsigned char>(*p) < 0x20 && *p != '\t' &&
+                *p != '\r' && *p != '\n') return false;
+            ++p;
+        }
+    }
+    return true;
+}
+}  // namespace
+
+esp_err_t WebServer::api_follow_handler(httpd_req_t* req) {
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    const bool supported = StartBoardGreenFollow && StopBoardGreenFollow && GetBoardGreenFollowState;
+#else
+    const bool supported = false;
+#endif
+    if (!supported) {
+        return FollowError(req, "501 Not Implemented",
+                           "{\"available\":false,\"error\":\"当前主板不支持绿色跟随\"}",
+                           req->method != HTTP_GET && req->content_len != 0);
+    }
+    bool failed_start = false;
+    if (req->method == HTTP_POST) {
+        constexpr size_t kMaxBody = 256;
+        if (req->content_len == 0 || req->content_len > kMaxBody) {
+            return FollowError(req, "400 Bad Request", "{\"error\":\"请求长度须为 1 至 256 字节\"}", true);
+        }
+        char body[kMaxBody + 1];
+        size_t received = 0;
+        const int64_t deadline = esp_timer_get_time() + 2000000;
+        while (received < req->content_len) {
+            const int n = httpd_req_recv(req, body + received, req->content_len - received);
+            if (n <= 0 || esp_timer_get_time() > deadline) {
+                return FollowError(req, "408 Request Timeout", "{\"error\":\"请求接收未完成\"}", true);
+            }
+            received += static_cast<size_t>(n);
+        }
+        body[received] = '\0';
+        cJSON* command = nullptr;
+        if (!memchr(body, '\0', received) && FollowJsonLexemes(body))
+            command = cJSON_ParseWithLengthOpts(body, received + 1, nullptr, true);
+        bool valid = cJSON_IsObject(command);
+        unsigned seen = 0;
+        int duration_s = 60;
+        bool on = false;
+        bool observe_only = false;
+        if (valid) {
+            const cJSON* item = nullptr;
+            cJSON_ArrayForEach(item, command) {
+                unsigned field = 0;
+                if (strcmp(item->string, "on") == 0) {
+                    field = 1;
+                    valid = valid && cJSON_IsBool(item);
+                    on = cJSON_IsTrue(item);
+                } else if (strcmp(item->string, "duration_s") == 0) {
+                    field = 2;
+                    valid = valid && cJSON_IsNumber(item) && item->valuedouble >= 30 &&
+                            item->valuedouble <= 120 && item->valuedouble == item->valueint;
+                    duration_s = item->valueint;
+                } else if (strcmp(item->string, "observe_only") == 0) {
+                    field = 4;
+                    valid = valid && cJSON_IsBool(item);
+                    observe_only = cJSON_IsTrue(item);
+                }
+                if (!field || (seen & field)) valid = false;
+                seen |= field;
+            }
+        }
+        valid = valid && (seen & 1);
+        cJSON_Delete(command);
+        if (!valid) return FollowError(req, "400 Bad Request", "{\"error\":\"跟随参数无效\"}");
+        {
+            std::lock_guard<std::mutex> lock(green_follow_admission_mutex);
+            WebServer* server = static_cast<WebServer*>(req->user_ctx);
+            if (on && server->IsControlMode())
+                return FollowError(req, "409 Conflict",
+                                   "{\"error\":\"图传或控制模式运行中，不能启动绿色跟随\"}");
+            if (on) failed_start = !StartBoardGreenFollow(duration_s, observe_only);
+            else StopBoardGreenFollowIfSupported();
+        }
+    }
+    // Snapshot immediately: the board owns the returned string and may refresh it.
+    const char* state = GetBoardGreenFollowState();
+    if (!state) return FollowError(req, "500 Internal Server Error", "{\"error\":\"跟随状态不可用\"}");
+    const std::string snapshot(state);
+    if (failed_start) {
+        cJSON* result = cJSON_Parse(snapshot.c_str());
+        if (!cJSON_IsObject(result)) {
+            cJSON_Delete(result);
+            return FollowError(req, "409 Conflict", "{\"error\":\"跟随启动失败\"}");
+        }
+        const cJSON* error = cJSON_GetObjectItemCaseSensitive(result, "error");
+        if (!cJSON_IsString(error) || !error->valuestring[0]) {
+            cJSON_DeleteItemFromObjectCaseSensitive(result, "error");
+            cJSON_AddStringToObject(result, "error", "跟随启动失败");
+        }
+        char* response = cJSON_PrintUnformatted(result);
+        cJSON_Delete(result);
+        if (!response) return FollowError(req, "500 Internal Server Error", "{\"error\":\"内存不足\"}");
+        httpd_resp_set_status(req, "409 Conflict");
+        const esp_err_t sent = httpd_resp_sendstr(req, response);
+        cJSON_free(response);
+        return sent;
+    }
+    return httpd_resp_sendstr(req, snapshot.c_str());
+}
 
 // ──────────────────────────────────────────────────────────────────────
 //  /api/max_speed
@@ -308,12 +482,17 @@ bool WebServer::Start(int port) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = port;
-    config.max_uri_handlers = 24;  // 已注册约 20 个（含 /api/wakeword 的 GET/POST + 图传 /cam /cam_mode），留余量
+    config.max_uri_handlers = 26;  // Includes the two green-follow method routes.
     // 增加超时设置以更好地处理频繁请求
     config.recv_wait_timeout = 5;  // 接收超时5秒
     config.send_wait_timeout = 5;  // 发送超时5秒
     config.max_resp_headers = 8;   // 减少响应头数量
-    config.stack_size = 12288;     // /stream MJPEG 在 httpd 任务里做 JPEG 编码，需要大栈
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // V2 serves MJPEG on a separate server; this task handles HTTP and WS.
+    config.stack_size = 8192;
+#else
+    config.stack_size = 12288;
+#endif
     // TLS 连接的内存走 PSRAM（CONFIG_MBEDTLS_EXTERNAL_MEM_ALLOC=y），不再受内部 RAM 限制。
     //   ⚠️ 之前设 4，手机打开页面时（页面+WS+favicon+预连接）立刻打满 →
     //      httpd_accept_conn 直接拒绝新连接 = "手机压根进不去"。
@@ -335,17 +514,17 @@ bool WebServer::Start(int port) {
         return false;
     }
 
-    // ── 图传页双向音频（车↔手机）──
-    //   下行：AudioService 的 monitor sink → AudioBridge → 广播二进制 WS 帧
-    //   上行：WS 二进制帧 → AudioBridge 队列 → 独立任务写 I2S
-    AudioBridge::Start();
-    AudioBridge::SetSender([this](const int16_t* pcm, size_t samples) {
-        this->SendBinaryToWsClients(reinterpret_cast<const uint8_t*>(pcm),
-                                    samples * sizeof(int16_t));
-    });
-    Application::GetInstance().SetAudioMonitorSink([](std::vector<int16_t>&& pcm) {
-        AudioBridge::OnMicFrame(std::move(pcm));
-    });
+    // Camera-only test mode keeps the video and motor path, with both audio directions disabled.
+    if constexpr (AudioBridge::kCameraAudioEnabled) {
+        AudioBridge::Start();
+        AudioBridge::SetSender([this](const int16_t* pcm, size_t samples) {
+            this->SendBinaryToWsClients(reinterpret_cast<const uint8_t*>(pcm),
+                                        samples * sizeof(int16_t));
+        });
+        Application::GetInstance().SetAudioMonitorSink([](std::vector<int16_t>&& pcm) {
+            AudioBridge::OnMicFrame(std::move(pcm));
+        });
+    }
 
     // 抑制 httpd 的"客户端断连"警告日志（防止刷屏饿死唤醒任务）
     //   ─── 为什么要这么做 ──────────────────────────────────────
@@ -460,6 +639,25 @@ bool WebServer::Start(int port) {
     };
     httpd_register_uri_handler(server_handle_, &api_wakeword_post_uri);
 
+    httpd_uri_t follow_get_uri = {
+        .uri = "/api/follow",
+        .method = HTTP_GET,
+        .handler = api_follow_handler,
+        .user_ctx = this
+    };
+    httpd_uri_t follow_post_uri = {
+        .uri = "/api/follow",
+        .method = HTTP_POST,
+        .handler = api_follow_handler,
+        .user_ctx = this
+    };
+    if (httpd_register_uri_handler(server_handle_, &follow_get_uri) != ESP_OK ||
+        httpd_register_uri_handler(server_handle_, &follow_post_uri) != ESP_OK) {
+        ESP_LOGE(TAG, "Failed to register green-follow routes");
+        Stop();
+        return false;
+    }
+
     // 把上次保存的显示模式贴回屏幕（断电保持）
     ApplySavedChatDisplayMode();
 
@@ -512,7 +710,13 @@ bool WebServer::Start(int port) {
 
     // 图传遥控端点（/cam /stream /cam_mode）
     RegisterCameraHandlers(server_handle_, this);
+    ESP_LOGI(TAG, "Web server started (http + ws + cam)");
 
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // The optional HTTPS server and its frame worker are only needed for intercom.
+    if constexpr (!AudioBridge::kCameraAudioEnabled)
+        return true;
+#endif
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
     httpd_ssl_config_t secure = HTTPD_SSL_CONFIG_DEFAULT();
     secure.httpd.ctrl_port = 32770;     // HTTP uses 32768, video uses 32769.
@@ -524,11 +728,17 @@ bool WebServer::Start(int port) {
     secure.httpd.lru_purge_enable = true;
     secure.httpd.recv_wait_timeout = 3;
     secure.httpd.send_wait_timeout = 2;
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    extern bool ConfigureRobotIntercomIdentity(httpd_ssl_config_t&);
+    esp_err_t secure_result = ConfigureRobotIntercomIdentity(secure)
+        ? httpd_ssl_start(&intercom_server_handle_, &secure) : ESP_FAIL;
+#else
     secure.servercert = reinterpret_cast<const uint8_t*>(servercert_pem_start);
     secure.servercert_len = servercert_pem_end - servercert_pem_start;
     secure.prvtkey_pem = reinterpret_cast<const uint8_t*>(prvtkey_pem_start);
     secure.prvtkey_len = prvtkey_pem_end - prvtkey_pem_start;
     esp_err_t secure_result = httpd_ssl_start(&intercom_server_handle_, &secure);
+#endif
     if (secure_result == ESP_OK) {
         httpd_register_uri_handler(intercom_server_handle_, &ws_uri);
         RegisterCameraHandlers(intercom_server_handle_, this, true);
@@ -538,8 +748,6 @@ bool WebServer::Start(int port) {
         ESP_LOGE(TAG, "HTTPS intercom start failed: %s", esp_err_to_name(secure_result));
     }
 #endif
-
-    ESP_LOGI(TAG, "Web server started (http + ws + cam)");
     return true;
 }
 
@@ -1445,6 +1653,19 @@ const char* WebServer::get_html_page() {
 
     </div><!-- /controlView -->
 
+    <section id="followPanel" class="light-panel" aria-label="绿色跟随" hidden>
+        <div class="light-row"><strong>绿色跟随</strong></div>
+        <div class="light-row">
+            <label>运行时长 <input type="number" id="followDuration" min="30" max="120" step="1" value="60" style="width:70px"> 秒</label>
+            <label><input type="checkbox" id="followObserve"> 只检测不动车</label>
+        </div>
+        <div class="light-row">
+            <button class="btn" id="followStart" disabled>开始跟随</button>
+            <button class="btn" id="followStop" disabled>停止跟随</button>
+        </div>
+        <div id="followStatus" role="status" aria-live="polite">正在读取状态...</div>
+    </section>
+
     <section id="lightPanel" class="light-panel" aria-label="彩灯" hidden>
         <fieldset id="lightControls" class="light-controls" disabled>
             <div class="light-row">
@@ -2022,6 +2243,155 @@ const char* WebServer::get_html_page() {
         if ($btn) { $btn.style.transform = 'scale(0.9)'; setTimeout(() => $btn.style.transform = '', 120); }
         ws.send(JSON.stringify({t:'interrupt'}));
     };
+
+    // Green-follow owns only HTTP status/commands; it never enters WS control mode.
+    const $followPanel = document.getElementById('followPanel');
+    const $followStart = document.getElementById('followStart');
+    const $followStop = document.getElementById('followStop');
+    const $followDuration = document.getElementById('followDuration');
+    const $followObserve = document.getElementById('followObserve');
+    const $followStatus = document.getElementById('followStatus');
+    let followState = null;
+    let followUnavailable = !hasMotors;
+    let followExited = false;
+    let followFlight = null;
+    let followPoll = null;
+    function clearFollowPoll() {
+        if (followPoll !== null) clearTimeout(followPoll);
+        followPoll = null;
+    }
+    function followButtons() {
+        const blocked = followUnavailable || !followState?.available || !!followFlight ||
+            document.hidden || followExited;
+        $followStart.disabled = blocked || followState?.running === true;
+        // Allow a confirmed stop after an ambiguous timeout as well as while running.
+        $followStop.disabled = blocked;
+        $followDuration.disabled = $followObserve.disabled = blocked || followState?.running === true;
+    }
+    function paintFollow(state) {
+        if (state?.available === false) {
+            followUnavailable = true;
+            $followPanel.hidden = true;
+            clearFollowPoll();
+            followState = null;
+            return;
+        }
+        // Runner uses millisecond timing and grid coordinates; retain compatibility
+        // with the initial HTTP contract's seconds/target/x/y status names.
+        if (state && typeof state === 'object') state = {...state,
+            left_s:state.left_s ?? (Number.isFinite(state.remaining_ms) ? Math.ceil(state.remaining_ms / 1000) : undefined),
+            target:state.target ?? state.found, x:state.x ?? state.cx, y:state.y ?? state.cy,
+            error:state.error ?? ''};
+        if (state?.available !== true || typeof state.running !== 'boolean' ||
+            typeof state.observe_only !== 'boolean' || typeof state.state !== 'string' ||
+            typeof state.target !== 'boolean' || !Number.isFinite(state.left_s) ||
+            !Number.isFinite(state.x) || !Number.isFinite(state.y) ||
+            !Number.isFinite(state.area) || typeof state.error !== 'string') {
+            throw new Error('跟随状态响应无效');
+        }
+        followState = state;
+        $followPanel.hidden = false;
+        const stateName = ({stopped:'已停止', starting:'正在启动', searching:'寻找绿色目标',
+            tracking:'正在跟随', lost:'目标丢失', stopping:'正在停止',
+            observing:'正在检测', error:'运行异常'})[state.state] || '设备运行状态已更新';
+        $followStatus.textContent = state.error || (stateName +
+            (state.running ? ' ｜ ' + (state.observe_only ? '只检测不动车' : '跟随模式') +
+                ' ｜ 剩余 ' + Math.max(0, state.left_s) + ' 秒' : '') +
+            (state.target ? ' ｜ 目标坐标 ' + state.x + ', ' + state.y + ' ｜ 面积 ' + state.area : ''));
+    }
+    function queueFollowPoll() {
+        clearFollowPoll();
+        if (!followUnavailable && followState?.running && !document.hidden &&
+            !followExited && !$followPanel.hidden) {
+            followPoll = setTimeout(() => { followPoll = null; requestFollow(); }, 1000);
+        }
+    }
+    async function requestFollow(command) {
+        if (followUnavailable || followExited || document.hidden || followFlight) return;
+        clearFollowPoll();
+        const flight = {controller: typeof AbortController === 'function' ? new AbortController() : null,
+            timer: null, cancel: null};
+        followFlight = flight;
+        followButtons();
+        if (command) $followStatus.textContent = '正在等待设备确认...';
+        const bounded = new Promise((resolve, reject) => {
+            flight.cancel = () => reject(new Error('请求已取消'));
+            flight.timer = setTimeout(() => {
+                if (flight.controller) flight.controller.abort();
+                reject(new Error('请求超时，请重新读取设备状态'));
+            }, 8000);
+        });
+        try {
+            const options = {cache:'no-store'};
+            if (flight.controller) options.signal = flight.controller.signal;
+            if (command) Object.assign(options, {method:'POST',
+                headers:{'Content-Type':'application/json'}, body:JSON.stringify(command)});
+            // Bound response-body reading too, even if fetch/abort is not implemented by a client.
+            const response = await Promise.race([fetch('/api/follow', options).then(async r => {
+                let state;
+                try { state = await r.json(); } catch (e) {
+                    if (r.status !== 501) throw new Error('跟随状态响应无效');
+                }
+                return {ok:r.ok, status:r.status, state};
+            }), bounded]);
+            if (followFlight !== flight || followExited || document.hidden) return;
+            if (response.status === 501) {
+                paintFollow({available:false});
+                return;
+            }
+            if (!response.ok) {
+                // A 409 may include the board's authoritative state plus its failure reason.
+                if (response.state?.available === true && typeof response.state.running === 'boolean')
+                    paintFollow(response.state);
+                throw new Error(response.state?.error || '跟随请求失败（' + response.status + '）');
+            }
+            paintFollow(response.state);
+        } catch (error) {
+            if (followFlight === flight && !followExited && !document.hidden)
+                $followStatus.textContent = error.message || '跟随请求失败';
+        } finally {
+            clearTimeout(flight.timer);
+            if (followFlight === flight) {
+                followFlight = null;
+                followButtons();
+                queueFollowPoll();
+            }
+        }
+    }
+    $followStart.addEventListener('click', () => {
+        if ($followStart.disabled || followFlight) return;
+        const duration = Number($followDuration.value);
+        if (!Number.isInteger(duration) || duration < 30 || duration > 120) {
+            $followStatus.textContent = '运行时长须为 30 至 120 秒的整数';
+            return;
+        }
+        requestFollow({on:true, duration_s:duration, observe_only:$followObserve.checked});
+    });
+    $followStop.addEventListener('click', () => {
+        if (!$followStop.disabled) requestFollow({on:false});
+    });
+    function suspendFollow() {
+        clearFollowPoll();
+        const flight = followFlight;
+        followFlight = null;
+        if (flight) {
+            clearTimeout(flight.timer);
+            flight.cancel();
+            if (flight.controller) flight.controller.abort();
+        }
+        followButtons();
+    }
+    document.addEventListener('visibilitychange', () => {
+        if (document.hidden) suspendFollow();
+        else requestFollow();
+    });
+    window.addEventListener('pagehide', () => { followExited = true; suspendFollow(); });
+    window.addEventListener('pageshow', () => {
+        if (!followExited) return;
+        followExited = false;
+        requestFollow();
+    });
+    requestFollow();
 
     // Manual lamp stays usable without entering motor control mode.
     const $lightPanel = document.getElementById('lightPanel');
@@ -2913,7 +3283,11 @@ void WebServer::session_timer_task(void* arg) {
         std::lock_guard<std::mutex> lock(srv->session_timer_mutex_);
         srv->session_timer_handle_ = nullptr;
     }
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    vTaskDeleteWithCaps(nullptr);
+#else
     vTaskDelete(nullptr);
+#endif
 }
 
 void WebServer::CancelSessionTimer() {
@@ -2943,8 +3317,16 @@ void WebServer::StartSessionTimerLocked() {
         return;
     session_timer_stop_requested_ = false;
     // Keep creation/publication atomic with respect to cancellation and worker completion.
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // These monitors only schedule application work and service network/control state.
+    // Keep their retained stacks out of the internal RAM needed by TLS and JPEG.
+    BaseType_t rc =
+        xTaskCreateWithCaps(session_timer_task, "ws_session", 6144, this, 1, &session_timer_handle_,
+                            MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
     BaseType_t rc =
         xTaskCreate(session_timer_task, "ws_session", 6144, this, 1, &session_timer_handle_);
+#endif
     if (rc != pdPASS) {
         ESP_LOGE(TAG, "Failed to create session timer task");
         session_timer_handle_ = nullptr;
@@ -3049,6 +3431,10 @@ void WebServer::control_mode_timer_task(void* arg) {
             std::lock_guard<std::mutex> lock(srv->control_mode_timer_mutex_);
             stopping = srv->control_mode_timer_stop_requested_;
         }
+        // Session destruction only marks the exact client; lifecycle effects run here,
+        // even when control mode is off and no state broadcasts are being produced.
+        if (!stopping && !srv->stopping_)
+            srv->RemoveFailedWsClients();
         if (!stopping && !srv->stopping_ && srv->control_mode_) {
             // A busy client-list mutex is not evidence that all clients left.
             bool no_client = false;
@@ -3080,7 +3466,11 @@ void WebServer::control_mode_timer_task(void* arg) {
         srv->control_mode_timer_handle_ = nullptr;
     }
     // No further access to srv: Stop may now destroy its synchronization primitives.
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    vTaskDeleteWithCaps(nullptr);
+#else
     vTaskDelete(nullptr);
+#endif
 }
 
 void WebServer::CancelControlModeTimer() {
@@ -3107,21 +3497,28 @@ void WebServer::CancelControlModeTimer() {
     }
 }
 
-void WebServer::StartControlModeTimerLocked() {
+bool WebServer::StartControlModeTimerLocked() {
     std::lock_guard<std::mutex> lock(control_mode_timer_mutex_);
-    if (!server_handle_ || stopping_ || control_mode_timer_joiners_ != 0 ||
-        control_mode_timer_handle_) {
-        return;
-    }
+    if (!server_handle_ || stopping_ || control_mode_timer_joiners_ != 0)
+        return false;
+    if (control_mode_timer_handle_)
+        return !control_mode_timer_stop_requested_;
     control_mode_timer_stop_requested_ = false;
     // Disconnect cleanup can nest state broadcasts and audio shutdown; 2 KB overflowed.
     // Hold the timer mutex through creation so the worker cannot finish before publication.
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    BaseType_t rc =
+        xTaskCreateWithCaps(control_mode_timer_task, "ws_ctrlmode", 6144, this, 1,
+                            &control_mode_timer_handle_, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+#else
     BaseType_t rc = xTaskCreate(control_mode_timer_task, "ws_ctrlmode", 6144, this, 1,
                                 &control_mode_timer_handle_);
+#endif
     if (rc != pdPASS) {
         ESP_LOGE(TAG, "Failed to create control mode timer task");
         control_mode_timer_handle_ = nullptr;
     }
+    return rc == pdPASS;
 }
 
 void WebServer::SetControlModeEnabled(bool enabled) {
@@ -3131,6 +3528,8 @@ void WebServer::SetControlModeEnabled(bool enabled) {
 }
 
 void WebServer::StartControlMode() {
+    std::lock_guard<std::mutex> follow_admission(green_follow_admission_mutex);
+    StopBoardGreenFollowIfSupported();
     WsLifecycleLock lifecycle(ws_lifecycle_mutex_);
     if (stopping_.load())
         return;
@@ -3286,31 +3685,64 @@ esp_err_t WebServer::check_session_active(httpd_req_t *req, bool* is_active) {
 //  WebSocket 客户端管理
 // ════════════════════════════════════════════════════════════════════════════
 
-void WebServer::AddWsClient(int fd, httpd_handle_t owner) {
+bool WebServer::AddWsClient(httpd_req_t* req) {
     WsLifecycleLock lifecycle(ws_lifecycle_mutex_);
-    if (stopping_.load() || !ws_clients_mutex_)
-        return;
-    if (xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
-        // Every handshake gets a new identity, including a recycled fd left in the list.
-        for (auto& c : ws_clients_) {
-            if (c.fd == fd) {
-                c.owner = owner;
-                c.generation = ++ws_client_generation_;
-                c.send_failed = false;
-                c.control_on = false;
-                c.audio_on = false;
-                xSemaphoreGive(ws_clients_mutex_);
-                return;
+    if (stopping_.load() || !ws_clients_mutex_ || req->sess_ctx || !StartControlModeTimerLocked())
+        return false;
+    auto* context = new (std::nothrow)
+        WsSessionContext{this, {httpd_req_to_sockfd(req), req->handle, ++ws_client_generation_}};
+    if (!context)
+        return false;
+    xSemaphoreTake(ws_clients_mutex_, portMAX_DELAY);
+    // Keep old subscriptions for deferred cleanup, but fd-based handlers must only
+    // see the new generation. Another HTTPD can accept the fd before free_ctx runs.
+    for (auto& client : ws_clients_) {
+        if (client.fd == context->client.fd)
+            client.send_failed = true;
+    }
+    ws_clients_.push_back(context->client);
+    const unsigned total = ws_clients_.size();
+    xSemaphoreGive(ws_clients_mutex_);
+    req->sess_ctx = context;
+    req->free_ctx = FreeWsSessionContext;
+    ESP_LOGI(TAG, "WS client %d added (total=%u)", context->client.fd, total);
+    return true;
+}
+
+void WebServer::FreeWsSessionContext(void* ctx) {
+    auto* context = static_cast<WsSessionContext*>(ctx);
+    WebServer* server = context->server;
+    // HTTPD can destroy a session while a producer owns lifecycle and waits for
+    // queue_work. Only take the client-list mutex here; never run lifecycle/I/O.
+    xSemaphoreTake(server->ws_clients_mutex_, portMAX_DELAY);
+    for (auto& client : server->ws_clients_) {
+        if (client.fd == context->client.fd && client.owner == context->client.owner &&
+            client.generation == context->client.generation) {
+            client.send_failed = true;
+            break;
+        }
+    }
+    xSemaphoreGive(server->ws_clients_mutex_);
+    delete context;
+}
+
+void WebServer::RemoveFailedWsClients() {
+    WsLifecycleLock lifecycle(ws_lifecycle_mutex_);
+    for (;;) {
+        WsClient failed{};
+        bool found = false;
+        xSemaphoreTake(ws_clients_mutex_, portMAX_DELAY);
+        for (const auto& client : ws_clients_) {
+            if (client.send_failed) {
+                failed = client;
+                found = true;
+                break;
             }
         }
-        WsClient c;
-        c.fd = fd;
-        c.owner = owner;
-        c.generation = ++ws_client_generation_;
-        c.audio_on = false;
-        ws_clients_.push_back(c);
         xSemaphoreGive(ws_clients_mutex_);
-        ESP_LOGI(TAG, "WS client %d added (total=%u)", fd, (unsigned)ws_clients_.size());
+        if (!found || stopping_.load())
+            return;
+        RemoveWsClient(failed);
     }
 }
 
@@ -3322,7 +3754,7 @@ void WebServer::SetWsClientControl(int fd, bool on) {
     bool any_control = false;
     xSemaphoreTake(ws_clients_mutex_, portMAX_DELAY);
     for (auto& client : ws_clients_) {
-        if (client.fd == fd) {
+        if (client.fd == fd && !client.send_failed) {
             client.control_on = on;
             found = true;
         }
@@ -3337,22 +3769,25 @@ void WebServer::SetWsClientControl(int fd, bool on) {
         EndControlMode();
 }
 
-void WebServer::RemoveWsClient(int fd) {
+void WebServer::RemoveWsClient(const WsClient& client) {
+    const int fd = client.fd;
     WsLifecycleLock lifecycle(ws_lifecycle_mutex_);
     if (stopping_.load() || !ws_clients_mutex_)
         return;
+    bool removed = false;
     bool last_one_gone = false;
     bool was_audio = false;
     bool was_control = false;
     bool any_control_left = false;
     bool any_audio_left = false;
-    if (xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (xSemaphoreTake(ws_clients_mutex_, portMAX_DELAY) == pdTRUE) {
         auto it = ws_clients_.begin();
         while (it != ws_clients_.end()) {
-            if (it->fd == fd) {
+            if (it->fd == fd && it->owner == client.owner && it->generation == client.generation) {
                 was_audio = it->audio_on;
                 was_control = it->control_on;
                 it = ws_clients_.erase(it);
+                removed = true;
                 break;
             } else
                 ++it;
@@ -3364,8 +3799,11 @@ void WebServer::RemoveWsClient(int fd) {
         // 在锁内判断"是否最后一个"，避免并发下误判
         last_one_gone = ws_clients_.empty();
         xSemaphoreGive(ws_clients_mutex_);
-        ESP_LOGI(TAG, "WS client %d removed (total=%u)", fd, (unsigned)ws_clients_.size());
+        if (removed)
+            ESP_LOGI(TAG, "WS client %d removed (total=%u)", fd, (unsigned)ws_clients_.size());
     }
+    if (!removed)
+        return;
 
     // 走掉的是最后一个音频订阅者 → 关掉下行链路（AudioService 侧立即零开销）
     if (was_audio && !any_audio_left) {
@@ -3447,7 +3885,7 @@ void WebServer::SecureWsSendWork(void* arg) {
         xSemaphoreTake(server->ws_clients_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
         for (const auto& client : server->ws_clients_) {
             if (client.fd == job->client.fd && client.owner == job->client.owner &&
-                client.generation == job->client.generation &&
+                client.generation == job->client.generation && !client.send_failed &&
                 (!job->binary || (client.audio_on && server->control_mode_.load()))) {
                 current = true;
                 break;
@@ -3487,26 +3925,15 @@ void WebServer::SecureWsSendWork(void* arg) {
 void WebServer::SendToAllWsClients(const char* data, size_t len) {
     if (!ws_clients_mutex_ || !server_handle_)
         return;
-    {
-        // The owner callback only marks failure. Apply lifecycle changes here, without
-        // an HTTPD callback ever waiting for a producer that owns lifecycle.
-        WsLifecycleLock lifecycle(ws_lifecycle_mutex_);
-        std::vector<int> failed;
-        if (xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(20)) == pdTRUE) {
-            for (const auto& client : ws_clients_) {
-                if (client.send_failed)
-                    failed.push_back(client.fd);
-            }
-            xSemaphoreGive(ws_clients_mutex_);
-        }
-        for (int fd : failed)
-            RemoveWsClient(fd);
-    }
     if (xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(20)) != pdTRUE)
         return;
 
     // 复制 fd 列表到局部，避免发送时持锁太久
-    std::vector<WsClient> clients = ws_clients_;
+    std::vector<WsClient> clients;
+    for (const auto& client : ws_clients_) {
+        if (!client.send_failed)
+            clients.push_back(client);
+    }
     xSemaphoreGive(ws_clients_mutex_);
 
     if (clients.empty())
@@ -3524,7 +3951,7 @@ void WebServer::SendToAllWsClients(const char* data, size_t len) {
             xSemaphoreGive(ws_send_mutex_);
         return;
     }
-    std::vector<int> failed;
+    std::vector<WsClient> failed;
     for (const auto& client : clients) {
         if (client.owner != server_handle_)
             continue;
@@ -3536,15 +3963,15 @@ void WebServer::SendToAllWsClients(const char* data, size_t len) {
             .len = len,
         };
         if (httpd_ws_send_frame_async(client.owner, client.fd, &frame) != ESP_OK) {
-            failed.push_back(client.fd);  // 失败多半是对端断了，锁外再清理
+            failed.push_back(client);  // 失败多半是对端断了，锁外再清理
         }
     }
     if (ws_send_mutex_)
         xSemaphoreGive(ws_send_mutex_);
 
-    for (int fd : failed) {
-        ESP_LOGD(TAG, "WS send to fd=%d failed, will remove", fd);
-        RemoveWsClient(fd);
+    for (const auto& client : failed) {
+        ESP_LOGD(TAG, "WS send to fd=%d failed, will remove", client.fd);
+        RemoveWsClient(client);
     }
 }
 
@@ -3559,7 +3986,7 @@ void WebServer::SendBinaryToWsClients(const uint8_t* data, size_t len) {
     if (xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
         clients.reserve(ws_clients_.size());
         for (auto& c : ws_clients_) {
-            if (c.audio_on)
+            if (c.audio_on && !c.send_failed)
                 clients.push_back(c);
         }
         xSemaphoreGive(ws_clients_mutex_);
@@ -3586,19 +4013,19 @@ void WebServer::SendBinaryToWsClients(const uint8_t* data, size_t len) {
             xSemaphoreGive(ws_send_mutex_);
         return;
     }
-    std::vector<int> failed;
+    std::vector<WsClient> failed;
     for (const auto& client : clients) {
         if (client.owner != server_handle_)
             continue;
         if (httpd_ws_send_frame_async(client.owner, client.fd, &frame) != ESP_OK)
-            failed.push_back(client.fd);
+            failed.push_back(client);
     }
     if (ws_send_mutex_)
         xSemaphoreGive(ws_send_mutex_);
 
-    for (int fd : failed) {
-        ESP_LOGD(TAG, "WS bin send to fd=%d failed, will remove", fd);
-        RemoveWsClient(fd);
+    for (const auto& client : failed) {
+        ESP_LOGD(TAG, "WS bin send to fd=%d failed, will remove", client.fd);
+        RemoveWsClient(client);
     }
 }
 
@@ -3614,7 +4041,7 @@ void WebServer::SetWsClientAudio(int fd, bool on) {
     bool found = false;
     if (xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(30)) == pdTRUE) {
         for (auto& c : ws_clients_) {
-            if (c.fd == fd) {
+            if (c.fd == fd && !c.send_failed) {
                 c.audio_on = on;
                 found = true;
             }
@@ -3638,7 +4065,7 @@ bool WebServer::IsWsClientAudio(int fd) {
     bool enabled = false;
     if (ws_clients_mutex_ && xSemaphoreTake(ws_clients_mutex_, pdMS_TO_TICKS(10)) == pdTRUE) {
         for (const auto& client : ws_clients_) {
-            if (client.fd == fd) {
+            if (client.fd == fd && !client.send_failed) {
                 enabled = client.audio_on;
                 break;
             }
@@ -3693,9 +4120,10 @@ const char* WebServer::GetLastStateJson() const {
 // WebSocket handler
 //   - httpd 自动处理握手（因为 .is_websocket = true）
 //   - 这里只需要管：收消息（来自浏览器的控制）+ 连接关闭
-esp_err_t WebServer::ws_handler(httpd_req_t *req) {
+esp_err_t WebServer::ws_handler(httpd_req_t* req) {
     WebServer* server = (WebServer*)req->user_ctx;
-    if (!server) return ESP_FAIL;
+    if (!server)
+        return ESP_FAIL;
     // ⚠️ 这里绝对不能打 ESP_LOGI：摇杆帧 25~40Hz 全走这个函数，每帧一条串口
     //   日志（USB-Serial-JTAG 一条几 ms）会直接给遥控链路加几十 ms 抖动，
     //   还挤占音频任务。连接/断开这些"低频事件"在下面各自分支里打即可。
@@ -3708,7 +4136,8 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
         // 之前用 httpd_ws_get_fd_info 检查发现会返回 INVALID → 让客户端重连 → 死循环，
         // 所以这里直接信任 is_websocket 标志，不做额外检查。
         int fd = httpd_req_to_sockfd(req);
-        server->AddWsClient(fd, req->handle);
+        if (!server->AddWsClient(req))
+            return ESP_FAIL;
         // ⚠️ 遥控报文是"每帧几十字节"的小包：lwIP 默认开 Nagle，小包要等前一个
         //   ACK 才发（最坏几十 ms）。控制链路必须关掉，否则握手/状态帧也会排队。
         int nodelay = 1;
@@ -3740,8 +4169,7 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
     // 先 peek 长度
     esp_err_t err = httpd_ws_recv_frame(req, &pkt, 0);
     if (err != ESP_OK) {
-        int fd = httpd_req_to_sockfd(req);
-        server->RemoveWsClient(fd);
+        // Returning failure destroys the session; free_ctx defers exact cleanup.
         // ⚠️ 必须返回 ESP_FAIL 让 httpd 关掉这个 socket（2026-10-19 实测）：
         //   原来返回 ESP_OK，httpd 认为请求处理完了但连接还在，于是**立刻再次
         //   调用 handler** → recv 又失败 → 又 RemoveWsClient …… 客户端断开后
@@ -3749,17 +4177,10 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
         //   实测日志里 "WS client 58 removed (total=0)" 连打几百行。
         return ESP_FAIL;
     }
-    // ── 客户端主动关闭（关标签页/切后台/手机锁屏）──
-    //   ⚠️ 2026-11-10 实测：浏览器发的是 WebSocket CLOSE 帧，不是直接断 TCP。
-    //      原来只靠 recv 出错才 RemoveWsClient，CLOSE 帧 len=2 能正常收下来 →
-    //      客户端从列表里永远删不掉 → 控制模式挂满 5 分钟（屏幕停在表情、
-    //      唤醒词一直关着）。这里显式处理，并让 httpd 关 socket。
-    if (pkt.type == HTTPD_WS_TYPE_CLOSE) {
-        int fd = httpd_req_to_sockfd(req);
-        ESP_LOGI(TAG, "WS client %d sent CLOSE", fd);
-        server->RemoveWsClient(fd);
+    // IDF handles CLOSE/PING automatically (handle_ws_control_frames=false).
+    // Session free_ctx covers CLOSE, transport errors, LRU eviction, and Stop.
+    if (pkt.type == HTTPD_WS_TYPE_CLOSE)
         return ESP_FAIL;
-    }
     if (pkt.len == 0) return ESP_OK;  // ping-only 帧
 
     // ⚠️ 长度上限校验（防畸形帧头导致溢出 + 越界写）
@@ -3777,8 +4198,7 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
     if (pkt.len > max_len) {
         ESP_LOGW(TAG, "WS frame too large (%u bytes, bin=%d), dropping client", (unsigned)pkt.len,
                  is_bin ? 1 : 0);
-        int fd = httpd_req_to_sockfd(req);
-        server->RemoveWsClient(fd);
+        // Returning failure destroys the session; free_ctx defers exact cleanup.
         return ESP_FAIL;  // 关连接，否则 handler 会被 httpd 反复重入
     }
 
@@ -3790,8 +4210,7 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
     err = httpd_ws_recv_frame(req, &pkt, pkt.len);
     if (err != ESP_OK) {
         free(buf);
-        int fd = httpd_req_to_sockfd(req);
-        server->RemoveWsClient(fd);
+        // Returning failure destroys the session; free_ctx defers exact cleanup.
         return ESP_FAIL;  // 关连接，否则 handler 会被 httpd 反复重入
     }
     buf[pkt.len] = '\0';
@@ -3801,6 +4220,10 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
     //   直接丢给 AudioBridge 的队列（最多 500ms，超了丢最旧），
     //   httpd 任务绝不在这里等 I2S。
     if (is_bin) {
+        if constexpr (!AudioBridge::kCameraAudioEnabled) {
+            free(buf);
+            return ESP_OK;
+        }
         WsLifecycleLock lifecycle(server->ws_lifecycle_mutex_);
         if (!server->stopping_.load() && server->IsControlMode() &&
             server->IsWsClientAudio(httpd_req_to_sockfd(req)) && pkt.len >= sizeof(int16_t) &&
@@ -3969,6 +4392,10 @@ esp_err_t WebServer::ws_handler(httpd_req_t *req) {
     if (is_ping) {
         if (server->IsWsClientAudio(httpd_req_to_sockfd(req))) server->TouchControlMode();
     } else if (is_audio_on) {
+        if constexpr (!AudioBridge::kCameraAudioEnabled) {
+            free(buf);
+            return ESP_OK;
+        }
         // Audio must own control mode so assistant playback cannot compete with direct PCM.
         WsLifecycleLock lifecycle(server->ws_lifecycle_mutex_);
         const int fd = httpd_req_to_sockfd(req);

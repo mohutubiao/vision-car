@@ -12,6 +12,9 @@
 //       独立任务写 codec 输出（喇叭）。队列只保留 ~500ms，宁丢延迟不堆积。
 namespace AudioBridge {
 
+// Disabled for the current camera-only test. Video and motor control stay enabled.
+inline constexpr bool kCameraAudioEnabled = false;
+
 // 下行发送回调（由 WebServer 注册，内部广播二进制帧给已订阅客户端）
 void SetSender(std::function<void(const int16_t*, size_t)> fn);
 

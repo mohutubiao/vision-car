@@ -203,6 +203,13 @@ bool DistanceGuard::BlocksForward() const {
     return (int32_t)(block_until_ms_ - now) > 0;   // 回绕安全的有符号差
 }
 
+bool DistanceGuard::ReadyForFollowing() const {
+    const uint32_t now = static_cast<uint32_t>(esp_timer_get_time() / 1000);
+    return enabled_ && sensor_ok_ && !text_mode_suspended_ && has_sample_ && baseline_seen_ &&
+           static_cast<uint32_t>(now - last_sample_ms_) <= 750 && state_ == kClear &&
+           !BlocksForward();
+}
+
 bool DistanceGuardBlocksForward() {
     return DistanceGuard::Instance().BlocksForward();
 }

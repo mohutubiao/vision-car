@@ -351,7 +351,8 @@ int CarOledDisplay::DrawString3x5(int x, int y, const char* s, bool on) {
 // ----------------------- 推送 framebuffer -----------------------
 
 void CarOledDisplay::PushFrame() {
-    if (!panel_) return;
+    if (!panel_ || idle_power_save_)
+        return;
     // SSD1306 1bpp 模式：esp_lcd_panel_draw_bitmap 每字节 8 个垂直像素
     // ⚠️ 2026-10-19 关键修复：原来不管返回值都 `dirty_ = false`。
     //   实测 I2C 偶发 NACK（"SSD1306_CMD_SET_COLUMN_RANGE failed"），
@@ -406,6 +407,129 @@ void CarOledDisplay::PushFrame() {
     push_fail_streak_++;   // 连续失败 → 板级 recovery 会重建 panel（花屏/掉线自愈）
 }
 
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+bool CarOledDisplay::SetReleasePage(ReleasePage page) {
+    if (!Lock()) return false;
+    release_page_ = page;
+    release_percent_.store(page == ReleasePage::Complete ? 100 : 0);
+    release_until_ms_ = esp_timer_get_time() / 1000 + 10000;
+    InvalidatePanelFrame();
+    RenderTick();
+    const bool shown = panel_ && !idle_power_save_ && !need_full_push_;
+    Unlock();
+    return shown;
+}
+#endif
+
+bool CarOledDisplay::HasCriticalUi() const {
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    if (release_page_ != ReleasePage::None) return true;
+#endif
+    return boot_anim_.load() || cfg_info_visible_ || act_code_visible_ || music_mode_.load() ||
+           speaking_.load() || animated_mode_.load() || power_connected_active_ ||
+           notice_until_ms_ > esp_timer_get_time() / 1000 ||
+           (chat_text_mode_ && (chat_playing_ || chat_pending_));
+}
+
+bool CarOledDisplay::ApplyIdlePowerSave(bool enabled) {
+    if (!panel_ || !refresh_timer_ || !refresh_task_)
+        return false;
+    if (idle_power_save_ != enabled) {
+        const esp_err_t err = esp_lcd_panel_disp_on_off(panel_, !enabled);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "idle display %s failed: %s", enabled ? "off" : "on",
+                     esp_err_to_name(err));
+            return false;
+        }
+        // Record the actual panel state even if changing the timer fails below.
+        idle_power_save_ = enabled;
+        if (!enabled)
+            InvalidatePanelFrame();
+        ESP_LOGI(TAG, "idle display power save %s", enabled ? "enabled" : "disabled");
+    }
+    const uint64_t period_us = enabled ? 1000 * 1000 : 60 * 1000;
+    if (refresh_period_us_ != period_us || !esp_timer_is_active(refresh_timer_)) {
+        esp_err_t err = esp_timer_is_active(refresh_timer_)
+                            ? esp_timer_restart(refresh_timer_, period_us)
+                            : esp_timer_start_periodic(refresh_timer_, period_us);
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "idle display timer failed: %s", esp_err_to_name(err));
+            return false;
+        }
+        refresh_period_us_ = period_us;
+    }
+    return true;
+}
+
+bool CarOledDisplay::SetIdlePowerSave(bool enabled) {
+    if (!lock_ || !Lock(100))
+        return false;
+    const bool critical = HasCriticalUi();
+    const bool applied = ApplyIdlePowerSave(enabled && !critical);
+    Unlock();
+    if (applied && (!enabled || critical))
+        RefreshTimerCb(this);
+    // Wake first even when busy, then tell the board to restart its idle interval.
+    return applied && !critical;
+}
+
+bool CarOledDisplay::InitializePanel(esp_lcd_panel_handle_t panel) {
+    auto checked = [](esp_err_t err, const char* step) {
+        if (err != ESP_OK) {
+            ESP_LOGW(TAG, "panel setup %s failed: %s", step, esp_err_to_name(err));
+            return false;
+        }
+        return true;
+    };
+    // With no reset GPIO, reset() does not hardware-reset or power-cycle the panel.
+    return checked(esp_lcd_panel_reset(panel), "reset") &&
+           checked(esp_lcd_panel_init(panel), "init") &&
+           checked(esp_lcd_panel_invert_color(panel, false), "invert") &&
+           checked(esp_lcd_panel_mirror(panel, mirror_x_, mirror_y_), "mirror") &&
+           checked(esp_lcd_panel_disp_on_off(panel, !idle_power_save_), "display power");
+}
+
+void CarOledDisplay::InvalidatePanelFrame() {
+    need_full_push_ = true;
+    dirty_ = true;
+    last_clock_minute_ = -1;
+    special_drawn_ = false;
+    text_idle_state_ = -1;
+    notice_drawn_ = false;
+    chat_force_redraw_ = true;
+    music_last_frame_ms_ = -1;
+    power_connected_last_frame_ms_ = -1;
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    boot_frame_pending_ = true;
+#endif
+    push_fail_streak_ = 0;
+}
+
+bool CarOledDisplay::ReinitializePanel() {
+    if (!lock_ || !Lock(200)) {
+        ESP_LOGW(TAG, "panel reinitialize skipped: display lock unavailable");
+        return false;
+    }
+    if (!panel_) {
+        ESP_LOGW(TAG, "panel reinitialize skipped: no existing panel");
+        Unlock();
+        return false;
+    }
+
+    // Even a partially completed init can invalidate the previous panel contents.
+    need_full_push_ = true;
+    dirty_ = true;
+    const bool ok = InitializePanel(panel_);
+    if (ok) {
+        InvalidatePanelFrame();
+    }
+    Unlock();
+    if (ok) {
+        ESP_LOGI(TAG, "panel reinitialized in place, full frame queued");
+    }
+    return ok;
+}
+
 void CarOledDisplay::DetachPanel() {
     if (!Lock(200)) return;
     panel_ = nullptr;
@@ -417,23 +541,32 @@ bool CarOledDisplay::NeedsPanelRepair() const {
     return panel_ == nullptr || push_fail_streak_.load() > 20;
 }
 
-// 运行期补挂屏幕（开机 0x3C 没 ACK 时由板级 recovery 任务调用）
-void CarOledDisplay::AttachPanel(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel) {
-    if (!panel) return;
-    if (!Lock(200)) return;
-    panel_io_ = panel_io;
-    panel_ = panel;
-    esp_lcd_panel_mirror(panel_, mirror_x_, mirror_y_);
-    esp_lcd_panel_disp_on_off(panel_, true);   // v5.5.x 的 ssd1306 init 不发 DISP_ON
-    last_clock_minute_ = -1;                   // 强制重绘当前界面
-    special_drawn_ = false;                    // 信息页（配网/验证码）也要重画
-    // 面板是重建的 → 屏幕上的内容未知（可能是残留/随机像素），
-    //   下一帧必须整屏推一次，否则脏矩形会把残留留下变成花条。
-    need_full_push_ = true;
-    push_fail_streak_ = 0;
-    dirty_ = true;
+// Publish borrowed candidate handles only after setup succeeds under the display lock.
+bool CarOledDisplay::AttachPanel(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel) {
+    if (!panel_io || !panel) {
+        ESP_LOGW(TAG, "panel attach skipped: missing candidate handles");
+        return false;
+    }
+    if (!lock_ || !Lock(200)) {
+        ESP_LOGW(TAG, "panel attach skipped: display lock unavailable");
+        return false;
+    }
+    if (panel_ || panel_io_) {
+        ESP_LOGW(TAG, "panel attach skipped: display already has panel handles");
+        Unlock();
+        return false;
+    }
+    const bool ok = InitializePanel(panel);
+    if (ok) {
+        panel_io_ = panel_io;
+        panel_ = panel;
+        InvalidatePanelFrame();
+    }
     Unlock();
-    ESP_LOGI(TAG, "panel attached at runtime, display recovered");
+    if (ok) {
+        ESP_LOGI(TAG, "panel attached at runtime, full frame queued");
+    }
+    return ok;
 }
 
 bool CarOledDisplay::Lock(int timeout_ms) {
@@ -447,14 +580,16 @@ void CarOledDisplay::Unlock() {
 
 bool CarOledDisplay::ShowPowerConnected() {
     if (!Lock(100)) return false;
-    if (boot_anim_.load() || cfg_info_visible_ || act_code_visible_) {
+    if (boot_anim_.load() || cfg_info_visible_ || act_code_visible_ || !ApplyIdlePowerSave(false)) {
         Unlock();
         return false;
     }
+    need_full_push_ = true;
     power_connected_start_ms_ = esp_timer_get_time() / 1000;
     power_connected_last_frame_ms_ = -1;
     power_connected_active_ = true;
     dirty_ = true;
+    RefreshTimerCb(this);
     Unlock();
     return true;
 }
@@ -583,6 +718,47 @@ void CarOledDisplay::RenderPowerConnected(int64_t elapsed_ms) {
 //    直接用 animated_mode_ 判断 → 放音乐时主循环每 tick 把表情画回去，
 //    和 timer 画的音符交替出现，看起来就是"隐约能看到表情"。
 void CarOledDisplay::RenderTick() {
+    // Both callers hold lock_. Even main-loop ticks must not draw while asleep.
+    // Keep a 1s notification timer so critical pages can wake without board polling.
+    if (idle_power_save_) {
+        if (!HasCriticalUi() || !ApplyIdlePowerSave(false))
+            return;
+    } else if (refresh_period_us_ != 60 * 1000) {
+        // Retry a failed timer transition after the panel has already woken.
+        if (!ApplyIdlePowerSave(false))
+            return;
+    }
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    if (release_page_ != ReleasePage::None) {
+        const bool updating = release_page_ != ReleasePage::LowBattery;
+        if (updating || esp_timer_get_time() / 1000 < release_until_ms_) {
+            const int percent = release_percent_.load();
+            if (dirty_ || need_full_push_ || percent != rendered_release_percent_) {
+                rendered_release_percent_ = percent;
+                Clear();
+                auto line = [this](int y, const char* text) {
+                    DrawUtf8String((kWidth - MeasureUtf8String(text)) / 2, y, text);
+                };
+                if (updating) {
+                    char title[32];
+                    snprintf(title, sizeof(title), "正在更新 %d%%", percent);
+                    line(3, title);
+                    DrawRect(12, 25, 104, 14, true);
+                    DrawFillRect(14, 27, percent, 10, true);
+                    line(45, "请勿关机");
+                } else {
+                    line(3, "发现新版本");
+                    line(24, "电量不足50%");
+                    line(45, "下次开机再更新");
+                }
+                PushFrame();
+            }
+            return;
+        }
+        release_page_ = ReleasePage::None;
+        InvalidatePanelFrame();
+    }
+#endif
     const int battery = battery_info_.load();
     if (battery != battery_rendered_info_) {
         battery_rendered_info_ = battery;
@@ -1607,17 +1783,18 @@ void CarOledDisplay::SetStatus(const char* status) {
 // 临时提示：置覆盖层状态，真正的绘制在 RenderTick 顶部做。
 //   ⚠️ 不用 status_text_ 那套：它在表情模式下不渲染（中文 6x8 会画成实心块）。
 void CarOledDisplay::ShowNotice(const char* text, int duration_ms) {
-    Lock(100);
+    if (!Lock(100))
+        return;
     if (text != nullptr) {
         strncpy(notice_text_, text, sizeof(notice_text_) - 1);
         notice_text_[sizeof(notice_text_) - 1] = 0;
     } else {
         notice_text_[0] = 0;
     }
-    notice_until_ms_ = (duration_ms > 0)
-        ? (esp_timer_get_time() / 1000 + duration_ms) : 0;
-    notice_drawn_ = false;      // 强制下一帧重绘
+    notice_until_ms_ = (duration_ms > 0) ? (esp_timer_get_time() / 1000 + duration_ms) : 0;
+    notice_drawn_ = false;  // 强制下一帧重绘
     dirty_ = true;
+    RefreshTimerCb(this);
     Unlock();
 }
 
@@ -1821,6 +1998,8 @@ void CarOledDisplay::SetWifiConfigInfo(const char* ssid, const char* url) {
     }
     LayoutWrappedLines(cfg_ssid_, cfg_lines_);
     cfg_info_visible_ = visible;
+    if (visible)
+        RefreshTimerCb(this);
     if (visible && power_connected_active_) EndPowerConnected();
     special_drawn_ = false;  // 内容变了 → 下一帧重画
     dirty_ = true;
@@ -1840,6 +2019,8 @@ void CarOledDisplay::SetActivationCode(const char* code) {
         act_code_[0] = 0;
     }
     act_code_visible_ = visible;
+    if (visible)
+        RefreshTimerCb(this);
     if (visible && power_connected_active_) EndPowerConnected();
     special_drawn_ = false;
     dirty_ = true;
@@ -1850,7 +2031,7 @@ void CarOledDisplay::SetActivationCode(const char* code) {
 void CarOledDisplay::SetEmotion(const char* emotion) {
     // C3 原版 8-idx 映射（逐字照抄 _c3_car_ref oled_display.cc）——
     //   用户确认 C3 车上这套效果正常。RoboEyes 渲染 + ApplyRoboEmotion。
-    Lock(100);
+    if (!Lock(100)) return;
     int idx = 0;  // default = neutral
     if (emotion) {
         std::string e(emotion);
@@ -1895,18 +2076,24 @@ void CarOledDisplay::SetEmotion(const char* emotion) {
 }
 
 void CarOledDisplay::SetAnimatedEmotionMode(bool enable) {
+    if (!Lock(100))
+        return;
     animated_mode_ = enable;
     // 进入时钟模式时把 last_clock_minute_ 设为 -1，让下一帧立即渲染
     if (!enable) {
         last_clock_minute_ = -1;
     }
     dirty_ = true;
+    if (enable)
+        RefreshTimerCb(this);
+    Unlock();
 }
 
 void CarOledDisplay::SetMusicMode(bool on) {
     if (!Lock(0)) return;
     if (music_mode_.load() != on || !on) {
         music_mode_ = false;
+        ++lyrics_generation_;
         const int64_t now = esp_timer_get_time() / 1000;
         music_spectrum_.SetEnabled(on, now);
         music_last_frame_ms_ = -1;
@@ -1922,6 +2109,8 @@ void CarOledDisplay::SetMusicMode(bool on) {
         chat_last_step_ms_ = on ? now : now - 100; // Redraw resumed chat on the next tick.
         music_mode_ = on;
         dirty_ = true;
+        if (on)
+            RefreshTimerCb(this);
     }
     Unlock();
 }
@@ -1936,6 +2125,7 @@ void CarOledDisplay::RenderMusic() {
     const int64_t now = esp_timer_get_time() / 1000;
     if (music_last_frame_ms_ >= 0 && now - music_last_frame_ms_ < 50) return;
     music_last_frame_ms_ = now;
+    ApplyTimedLyrics();
     Clear();
     DrawMusicText(song_name_, song_w_, 0, now - song_scroll_start_ms_);
     // 16 equal bars, 6 pixels wide with 2-pixel gaps. Zero always means no bar.
@@ -1957,16 +2147,19 @@ void CarOledDisplay::RenderMusic() {
 void CarOledDisplay::UpdateAnimatedEmotion() {
     // 主循环每 tick 也会调这里 → 必须走 RenderTick()，不能自己判断
     // （否则会和 timer 路径逻辑不一致，见 RenderTick 的注释）
-    if (Lock(0)) {
+    if (Lock(100)) {
         RenderTick();
         Unlock();
     }
 }
 
 void CarOledDisplay::SetSpeaking(bool on) {
-    if (speaking_.load() == on) return;
+    if (speaking_.load() == on)
+        return;
     speaking_ = on;
     dirty_ = true;
+    if (on)
+        RefreshTimerCb(this);
 }
 
 // Nonblocking publication from the battery timer, including USB-only changes.
@@ -2159,6 +2352,7 @@ void CarOledDisplay::SetSongName(const char* name) {
     char next[sizeof(song_name_)];
     CopyMusicText(next, sizeof(next), name);
     if (strcmp(song_name_, next) != 0) {
+        ++lyrics_generation_;
         memcpy(song_name_, next, strlen(next) + 1);
         song_w_ = MeasureUtf8String(song_name_);
         song_scroll_start_ms_ = esp_timer_get_time() / 1000;
@@ -2175,9 +2369,51 @@ void CarOledDisplay::SetSongName(const char* name) {
     Unlock();
 }
 
+bool CarOledDisplay::SetTimedLyrics(const char* current, const char* preview) {
+    const auto generation = lyrics_generation_.load();
+    if (!music_mode_.load()) return true;
+    std::unique_lock<std::mutex> lock(timed_lyrics_mutex_, std::try_to_lock);
+    if (!lock) return false;  // Playback retries on the next PCM frame.
+    if (generation != lyrics_generation_.load()) return true;
+
+    auto copy = [](auto& dest, const char* source) {
+        const size_t len = source ? strnlen(source, sizeof(dest) - 1) : 0;
+        if (len) memcpy(dest, source, len);
+        dest[len] = '\0';
+    };
+    timed_lyrics_.generation = generation;
+    copy(timed_lyrics_.current, current);
+    copy(timed_lyrics_.preview, preview);
+    timed_lyrics_pending_ = true;
+    return true;
+}
+
+void CarOledDisplay::ApplyTimedLyrics() {
+    TimedLyrics cue;
+    {
+        std::unique_lock<std::mutex> lock(timed_lyrics_mutex_, std::try_to_lock);
+        if (!lock || !timed_lyrics_pending_) return;
+        timed_lyrics_pending_ = false;
+        if (timed_lyrics_.generation != lyrics_generation_.load()) return;
+        cue = timed_lyrics_;
+    }
+    // Sanitize UTF-8 (including truncated code points) and wrap only on the render task.
+    CopyMusicText(music_lyrics_, sizeof(cue.current), cue.current);
+    LayoutWrappedLines(music_lyrics_, lyrics_lines_);
+    if (lyrics_lines_.size() == 2 && cue.preview[0]) {
+        size_t len = strlen(music_lyrics_);
+        music_lyrics_[len++] = '\n';
+        CopyMusicText(music_lyrics_ + len, sizeof(cue.preview), cue.preview);
+        LayoutWrappedLines(music_lyrics_, lyrics_lines_);
+    }
+    // Keep only the current two rows so the cloud lyrics page timer cannot advance them.
+    if (lyrics_lines_.size() > 3) lyrics_lines_.resize(3);
+}
+
 void CarOledDisplay::SetMusicLyrics(const char* lyrics) {
     if (!Lock(0))
         return;
+    ++lyrics_generation_;  // An explicit replacement or clear supersedes queued timed lyrics.
     // Allocate only on received updates, never on the refresh/audio paths.
     std::string next(sizeof(music_lyrics_), '\0');
     CopyMusicText(next.data(), next.size(), lyrics, true);

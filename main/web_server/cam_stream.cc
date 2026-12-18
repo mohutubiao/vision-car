@@ -19,6 +19,7 @@
 #include <mutex>
 #endif
 #include <lwip/sockets.h>
+#include <atomic>
 #include <string>
 #include <vector>
 
@@ -58,11 +59,23 @@ static httpd_handle_t stream_server_ = nullptr;
 //   放大到 480px 后更糊。62 单帧约 11.3KB → 16~18KB，带宽仍只 ~150KB/s。
 //   /stream 与 /frame 必须用同一个值，否则 Safari 逐帧路径和 Chrome 流
 //   会一个清一个糊。
-#if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
-// Favor remote-driving latency and throughput over fine image detail.
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+// Shared by HTTPD and the encoder worker; each frame snapshots it once.
+enum class CameraProfile { Speed, Quality };
+static std::atomic<CameraProfile> camera_profile_{CameraProfile::Speed};
+static int JpegQuality(CameraProfile profile) {
+    return profile == CameraProfile::Quality ? 65 : 28;
+}
+static int CurrentJpegQuality() {
+    return JpegQuality(camera_profile_.load(std::memory_order_relaxed));
+}
+#else
+#if CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
 static constexpr int kJpegQuality = 40;
 #else
 static constexpr int kJpegQuality = 62;
+#endif
+static int CurrentJpegQuality() { return kJpegQuality; }
 #endif
 
 // 关 Nagle：TLS 下每帧 JPEG 都是一个记录层写，开着 Nagle 会被 delayed ACK
@@ -96,6 +109,74 @@ void RequestStreamStop() {
 }
 
 static esp_err_t cam_mode_handler(httpd_req_t* req) {
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    auto invalid = [&]() {
+        httpd_resp_set_status(req, "400 Bad Request");
+        return httpd_resp_sendstr(req, "{\"error\":\"invalid camera mode query\"}");
+    };
+    char query[96] = {};
+    const size_t query_len = httpd_req_get_url_query_len(req);
+    if (query_len >= sizeof(query) ||
+        (query_len && httpd_req_get_url_query_str(req, query, sizeof(query)) != ESP_OK))
+        return invalid();
+    bool has_on = false, has_profile = false, has_read = false, on = false;
+    CameraProfile profile = CameraProfile::Speed;
+    char* token = query;
+    // Match complete raw tokens: duplicates, escapes and substring matches are rejected.
+    while (*token) {
+        char* next = strchr(token, '&');
+        if (next)
+            *next = '\0';
+        if (strcmp(token, "on=0") == 0 || strcmp(token, "on=1") == 0) {
+            if (has_on)
+                return invalid();
+            has_on = true;
+            on = token[3] == '1';
+        } else if (strcmp(token, "profile=speed") == 0 || strcmp(token, "profile=quality") == 0) {
+            if (has_profile)
+                return invalid();
+            has_profile = true;
+            profile = strcmp(token, "profile=quality") == 0 ? CameraProfile::Quality
+                                                            : CameraProfile::Speed;
+        } else if (strcmp(token, "read=1") == 0) {
+            if (has_read)
+                return invalid();
+            has_read = true;
+        } else {
+            return invalid();
+        }
+        if (!next)
+            break;
+        token = next + 1;
+        if (!*token)
+            return invalid();
+    }
+    if (has_read && (has_on || has_profile))
+        return invalid();
+    auto* ws = static_cast<WebServer*>(req->user_ctx);
+    if (has_on) {
+        if (on) {
+            auto& app = Application::GetInstance();
+            if (app.GetDeviceState() != kDeviceStateIdle)
+                app.ToggleChatState();
+            ws->StartControlMode();
+        } else {
+            ws->EndControlMode();
+        }
+        ESP_LOGI(TAG, "Camera control mode %s", on ? "ON" : "OFF");
+    }
+    if (has_profile)
+        camera_profile_.store(profile, std::memory_order_relaxed);
+    profile = camera_profile_.load(std::memory_order_relaxed);
+    char response[128];
+    snprintf(response, sizeof(response),
+             "{\"cam_mode\":%d,\"profile\":\"%s\",\"jpeg_quality\":%d,\"frame_period_ms\":%d}",
+             ws->IsControlMode() ? 1 : 0, profile == CameraProfile::Quality ? "quality" : "speed",
+             JpegQuality(profile), profile == CameraProfile::Quality ? 250 : 0);
+    return httpd_resp_sendstr(req, response);
+#else
     char buf[32] = {0};
     size_t len = httpd_req_get_url_query_len(req);
     bool on = false;
@@ -120,6 +201,7 @@ static esp_err_t cam_mode_handler(httpd_req_t* req) {
         ESP_LOGI(TAG, "Camera control mode OFF");
     }
     return ESP_OK;
+#endif
 }
 
 // ── 单帧 JPEG（/frame）─────────────────────────────────────────────
@@ -163,27 +245,31 @@ static camera_fb_t* WaitForFrame(int64_t deadline_us, bool stoppable, int64_t no
 }
 
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
-// Only SecureFrameWorker accesses this encoder and its retained output, including during send.
-struct SecureFrameEncoder {
+// Each HTTP stream or HTTPS worker owns its encoder and output buffer.
+struct FrameEncoder {
+    static constexpr int kHeaderRoom = 96;
+    ~FrameEncoder() { Reset(); }
     jpeg_enc_handle_t handle = nullptr;
+    uint8_t* storage = nullptr;
     uint8_t* output = nullptr;
     int capacity = 0;
     int width = 0;
     int height = 0;
+    int quality = 0;
 
     void Reset() {
         if (handle)
             jpeg_enc_close(handle);
-        heap_caps_free(output);
+        heap_caps_free(storage);
         handle = nullptr;
-        output = nullptr;
-        capacity = width = height = 0;
+        storage = output = nullptr;
+        capacity = width = height = quality = 0;
     }
 
-    bool Encode(const camera_fb_t* fb, int* length) {
+    bool Encode(const camera_fb_t* fb, int jpeg_quality, int* length) {
         // The S3 encoder reads a complete, 16-byte-aligned RGB565 image directly.
-        if (!fb->buf || (reinterpret_cast<uintptr_t>(fb->buf) & 15) != 0 ||
-            fb->width == 0 || fb->height == 0 || fb->width > INT_MAX / 2 / fb->height ||
+        if (!fb->buf || (reinterpret_cast<uintptr_t>(fb->buf) & 15) != 0 || fb->width == 0 ||
+            fb->height == 0 || fb->width > INT_MAX / 2 / fb->height ||
             fb->len != fb->width * fb->height * 2) {
             ESP_LOGW(TAG, "HTTPS /frame invalid RGB565 buffer: %ux%u len=%u aligned=%d",
                      static_cast<unsigned>(fb->width), static_cast<unsigned>(fb->height),
@@ -191,43 +277,54 @@ struct SecureFrameEncoder {
                      (reinterpret_cast<uintptr_t>(fb->buf) & 15) == 0);
             return false;
         }
-        if (width != fb->width || height != fb->height || !handle || !output) {
+        if (width != fb->width || height != fb->height || !output) {
             Reset();
+            // Match the existing encoder's bounded capacity; never grow for a profile change.
+            size_t output_capacity =
+                static_cast<size_t>(fb->width) * fb->height * 3 / 2 + 64 * 1024;
+            if (output_capacity < 128 * 1024)
+                output_capacity = 128 * 1024;
+            // Reserve space for the multipart header and trailing CRLF without copying JPEG data.
+            storage = static_cast<uint8_t*>(heap_caps_aligned_alloc(
+                16, kHeaderRoom + output_capacity + 2, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+            if (!storage) {
+                ESP_LOGW(TAG, "JPEG output allocation failed: %u",
+                         static_cast<unsigned>(output_capacity));
+                return false;
+            }
+            output = storage + kHeaderRoom;
+            capacity = static_cast<int>(output_capacity);
+            width = fb->width;
+            height = fb->height;
+        }
+        if (!handle || quality != jpeg_quality) {
+            // Only the worker owns this handle. Close before open to avoid overlapping
+            // internal allocations; retain the same PSRAM output across profile switches.
+            if (handle)
+                jpeg_enc_close(handle);
+            handle = nullptr;
             jpeg_enc_config_t cfg = DEFAULT_JPEG_ENC_CONFIG();
             cfg.width = fb->width;
             cfg.height = fb->height;
             cfg.src_type = JPEG_PIXEL_FORMAT_RGB565_BE;
             cfg.subsampling = JPEG_SUBSAMPLE_420;
-            cfg.quality = kJpegQuality;
+            cfg.quality = jpeg_quality;
             cfg.task_enable = false;
             jpeg_error_t err = jpeg_enc_open(&cfg, &handle);
             if (err != JPEG_ERR_OK || !handle) {
                 ESP_LOGW(TAG, "HTTPS /frame encoder open failed: %d internal_free=%u",
                          static_cast<int>(err),
                          static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)));
-                Reset();
+                if (handle)
+                    jpeg_enc_close(handle);
+                handle = nullptr;
                 return false;
             }
-            // Match the existing encoder's bounded capacity; never grow in the hot path.
-            size_t output_capacity = static_cast<size_t>(fb->width) * fb->height * 3 / 2 +
-                                     64 * 1024;
-            if (output_capacity < 128 * 1024)
-                output_capacity = 128 * 1024;
-            output = static_cast<uint8_t*>(heap_caps_malloc(
-                output_capacity, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-            if (!output) {
-                ESP_LOGW(TAG, "HTTPS /frame output allocation failed: %u",
-                         static_cast<unsigned>(output_capacity));
-                Reset();
-                return false;
-            }
-            capacity = static_cast<int>(output_capacity);
-            width = fb->width;
-            height = fb->height;
+            quality = jpeg_quality;
         }
         *length = 0;
-        jpeg_error_t err = jpeg_enc_process(handle, fb->buf, static_cast<int>(fb->len), output,
-                                           capacity, length);
+        jpeg_error_t err =
+            jpeg_enc_process(handle, fb->buf, static_cast<int>(fb->len), output, capacity, length);
         if (err != JPEG_ERR_OK || *length <= 0 || *length > capacity) {
             ESP_LOGW(TAG, "HTTPS /frame encode failed: %d bytes=%d capacity=%d internal_free=%u",
                      static_cast<int>(err), *length, capacity,
@@ -305,12 +402,13 @@ static camera_fb_t* WaitForSecureFrame(int64_t requested_us, SecureFrameStats* s
 #endif
 
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
-static esp_err_t HandleFrame(httpd_req_t* req, SecureFrameEncoder* encoder = nullptr,
+static esp_err_t HandleFrame(httpd_req_t* req, FrameEncoder* encoder = nullptr,
                              SecureFrameStats* stats = nullptr) {
 #else
 static esp_err_t HandleFrame(httpd_req_t* req) {
 #endif
     const int64_t requested_us = esp_timer_get_time();
+    const int jpeg_quality = CurrentJpegQuality();
     camera_fb_t* fb = nullptr;
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
     if (encoder)
@@ -339,7 +437,7 @@ static esp_err_t HandleFrame(httpd_req_t* req) {
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
     if (encoder && fb->format == PIXFORMAT_RGB565) {
         int encoded_length = 0;
-        ok = encoder->Encode(fb, &encoded_length);
+        ok = encoder->Encode(fb, jpeg_quality, &encoded_length);
         data = encoder->output;
         length = ok ? static_cast<size_t>(encoded_length) : 0;
     } else
@@ -369,7 +467,7 @@ static esp_err_t HandleFrame(httpd_req_t* req) {
                 bool ok;
             } ctx{&jpg, true};
             bool encoded = image_to_jpeg_cb(
-                fb->buf, fb->len, fb->width, fb->height, enc_fmt, kJpegQuality,
+                fb->buf, fb->len, fb->width, fb->height, enc_fmt, jpeg_quality,
                 [](void* arg, size_t, const void* data, size_t len) -> size_t {
                     auto* c = static_cast<Ctx*>(arg);
                     if (!c->ok || (len > 0 && data == nullptr)) {
@@ -410,15 +508,56 @@ static esp_err_t HandleFrame(httpd_req_t* req) {
 #else
     const size_t kChunk = 8192;
 #endif
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    int send_errno = 0;
+    int failed_offset = static_cast<int>(length);
+#endif
     esp_err_t result = ESP_OK;
-    for (size_t off = 0; off < length; off += kChunk) {
-        size_t n = (length - off < kChunk) ? (length - off) : kChunk;
-        result = httpd_resp_send_chunk(req, reinterpret_cast<const char*>(data) + off, n);
-        if (result != ESP_OK)
-            break;
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    if (encoder) {
+        // JPEG length is known. Avoid chunk-size/CRLF TLS records for every body chunk;
+        // ESP-TLS fragments the body into records within its 4096-byte output limit.
+        result = httpd_resp_send(req, reinterpret_cast<const char*>(data), length);
+        if (result != ESP_OK) {
+            send_errno = errno;
+            failed_offset = -1;  // The response API does not expose partial send progress.
+        }
+    } else
+#endif
+    {
+        for (size_t off = 0; off < length; off += kChunk) {
+            size_t n = (length - off < kChunk) ? (length - off) : kChunk;
+            result = httpd_resp_send_chunk(req, reinterpret_cast<const char*>(data) + off, n);
+            if (result != ESP_OK) {
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+                send_errno = errno;
+                failed_offset = static_cast<int>(off);
+#endif
+                break;
+            }
+        }
+        if (result == ESP_OK) {
+            result = httpd_resp_send_chunk(req, nullptr, 0);
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+            if (result != ESP_OK)
+                send_errno = errno;
+#endif
+        }
     }
-    if (result == ESP_OK)
-        result = httpd_resp_send_chunk(req, nullptr, 0);
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    if (encoder && result != ESP_OK) {
+        ESP_LOGW(TAG,
+                 "HTTPS /frame send failed: fd=%d result=%s errno=%d offset=%d length=%u "
+                 "send_ms=%lu internal_free=%u internal_largest=%u dma_free=%u dma_largest=%u",
+                 httpd_req_to_sockfd(req), esp_err_to_name(result), send_errno,
+                 failed_offset, static_cast<unsigned>(length),
+                 static_cast<unsigned long>((esp_timer_get_time() - send_start_us) / 1000),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL)),
+                 static_cast<unsigned>(heap_caps_get_free_size(MALLOC_CAP_DMA)),
+                 static_cast<unsigned>(heap_caps_get_largest_free_block(MALLOC_CAP_DMA)));
+    }
+#endif
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
     if (stats) {
         if (result == ESP_OK) {
@@ -465,7 +604,7 @@ static void CompleteSecureFrame(httpd_req_t* req, esp_err_t result) {
 }
 
 static void SecureFrameWorker(void*) {
-    SecureFrameEncoder encoder;
+    FrameEncoder encoder;
     SecureFrameStats stats;
     for (;;) {
         httpd_req_t* req = nullptr;
@@ -690,12 +829,17 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=camframe");
     httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    FrameEncoder encoder;
+    bool direct_rgb = true;
+#endif
     char part[100];
     unsigned long frames = 0;
     esp_err_t result = ESP_OK;
     ESP_LOGI(TAG, "stream started");
 
     while (true) {
+        const int jpeg_quality = CurrentJpegQuality();
         // 停止流请求（退出控制模式时 RequestStreamStop 置位）→ 立即退出释放 socket
         if (g_stream_stop_requested) {
             ESP_LOGI(TAG, "stream stopped by request");
@@ -779,78 +923,118 @@ static esp_err_t stream_handler(httpd_req_t* req) {
                 //   原来这里 return 一次、119 行又 return 一次
                 break;
         }
-        if (fb->format == PIXFORMAT_JPEG) {
-            // 已是 JPEG 直接发
-            snprintf(part, sizeof(part),
-                     "--camframe\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
-                     (unsigned)fb->len);
-            frame_ok = httpd_resp_send_chunk(req, part, strlen(part)) == ESP_OK &&
-                       httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len) == ESP_OK;
-            send_us = esp_timer_get_time() - encode_start_us;
-        } else if (enc_fmt != 0) {
-            struct StreamCtx {
-                httpd_req_t* req;
-                bool ok;
-                int64_t send_us;
-            } ctx{req, true, 0};
-            bool ok = image_to_jpeg_cb(
-                fb->buf, fb->len, fb->width, fb->height, enc_fmt, kJpegQuality,
-                [](void* arg, size_t index, const void* data, size_t len) -> size_t {
-                    auto* c = static_cast<StreamCtx*>(arg);
-                    if (!c->ok)
-                        return 0;
-                    if (len > 0 && data == nullptr) {
-                        c->ok = false;
-                        return 0;
-                    }
-                    int64_t start_us = esp_timer_get_time();
-                    esp_err_t sent = ESP_OK;
-                    if (index == 0) {
-                        const char* hdr = "--camframe\r\nContent-Type: image/jpeg\r\n\r\n";
-                        sent = httpd_resp_send_chunk(c->req, hdr, strlen(hdr));
-                    }
-                    if (sent == ESP_OK && len > 0) {
-                        sent = httpd_resp_send_chunk(c->req, (const char*)data, len);
-                    }
-                    int send_errno = errno;
-                    c->ok = sent == ESP_OK;
-                    c->send_us += esp_timer_get_time() - start_us;
-                    if (!c->ok) {
-                        ESP_LOGW(TAG, "video send failed: %s errno=%d bytes=%u send_ms=%lu",
-                                 esp_err_to_name(sent), send_errno, (unsigned)len,
-                                 (unsigned long)(c->send_us / 1000));
-                    }
-                    return c->ok ? len : 0;
-                },
-                &ctx);
-            if (!ok || !ctx.ok) {
-                ESP_LOGW(TAG, "video encode/send failed: encoded=%d sent=%d internal_free=%u",
-                         ok, ctx.ok, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+        bool complete_part = false;
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+        if (direct_rgb && fb->format == PIXFORMAT_RGB565) {
+            int length = 0;
+            if (encoder.Encode(fb, jpeg_quality, &length)) {
+                esp_camera_fb_return(fb);
+                fb = nullptr;
+                encode_us = esp_timer_get_time() - encode_start_us;
+                const int header = snprintf(
+                    part, FrameEncoder::kHeaderRoom,
+                    "--camframe\r\nContent-Type: image/jpeg\r\nContent-Length: %d\r\n\r\n", length);
+                if (header <= 0 || header >= FrameEncoder::kHeaderRoom) {
+                    result = ESP_FAIL;
+                    break;
+                }
+                auto* start = encoder.output - header;
+                memcpy(start, part, header);
+                memcpy(encoder.output + length, "\r\n", 2);
+                const auto sending = esp_timer_get_time();
+                result = httpd_resp_send_chunk(req, reinterpret_cast<const char*>(start),
+                                               header + length + 2);
+                send_us = esp_timer_get_time() - sending;
+                if (result != ESP_OK)
+                    break;
+                complete_part = true;
+            } else {
+                encoder.Reset();
+                direct_rgb = false;
+                ESP_LOGW(TAG, "Using converted JPEG for this stream");
             }
-            frame_ok = ok && ctx.ok;
-            send_us = ctx.send_us;
-            encode_us = esp_timer_get_time() - encode_start_us - send_us;
-        } else {
-            frame_ok = false;
         }
-        esp_camera_fb_return(fb);
-        if (!frame_ok) {
-            result = ESP_FAIL;
-            break;
-        }
-        int64_t send_start_us = esp_timer_get_time();
-        result = httpd_resp_send_chunk(req, "\r\n", 2);
-        send_us += esp_timer_get_time() - send_start_us;
-        if (result != ESP_OK) {
-            ESP_LOGW(TAG, "video trailer send failed: %s errno=%d", esp_err_to_name(result),
-                     errno);
-            break;
+#endif
+        if (!complete_part) {
+            if (fb->format == PIXFORMAT_JPEG) {
+                // 已是 JPEG 直接发
+                snprintf(part, sizeof(part),
+                         "--camframe\r\nContent-Type: image/jpeg\r\nContent-Length: %u\r\n\r\n",
+                         (unsigned)fb->len);
+                frame_ok = httpd_resp_send_chunk(req, part, strlen(part)) == ESP_OK &&
+                           httpd_resp_send_chunk(req, (const char*)fb->buf, fb->len) == ESP_OK;
+                send_us = esp_timer_get_time() - encode_start_us;
+            } else if (enc_fmt != 0) {
+                struct StreamCtx {
+                    httpd_req_t* req;
+                    bool ok;
+                    int64_t send_us;
+                } ctx{req, true, 0};
+                bool ok = image_to_jpeg_cb(
+                    fb->buf, fb->len, fb->width, fb->height, enc_fmt, jpeg_quality,
+                    [](void* arg, size_t index, const void* data, size_t len) -> size_t {
+                        auto* c = static_cast<StreamCtx*>(arg);
+                        if (!c->ok)
+                            return 0;
+                        if (len > 0 && data == nullptr) {
+                            c->ok = false;
+                            return 0;
+                        }
+                        int64_t start_us = esp_timer_get_time();
+                        esp_err_t sent = ESP_OK;
+                        if (index == 0) {
+                            const char* hdr = "--camframe\r\nContent-Type: image/jpeg\r\n\r\n";
+                            sent = httpd_resp_send_chunk(c->req, hdr, strlen(hdr));
+                        }
+                        if (sent == ESP_OK && len > 0) {
+                            sent = httpd_resp_send_chunk(c->req, (const char*)data, len);
+                        }
+                        int send_errno = errno;
+                        c->ok = sent == ESP_OK;
+                        c->send_us += esp_timer_get_time() - start_us;
+                        if (!c->ok) {
+                            ESP_LOGW(TAG, "video send failed: %s errno=%d bytes=%u send_ms=%lu",
+                                     esp_err_to_name(sent), send_errno, (unsigned)len,
+                                     (unsigned long)(c->send_us / 1000));
+                        }
+                        return c->ok ? len : 0;
+                    },
+                    &ctx);
+                if (!ok || !ctx.ok) {
+                    ESP_LOGW(TAG, "video encode/send failed: encoded=%d sent=%d internal_free=%u",
+                             ok, ctx.ok, (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL));
+                }
+                frame_ok = ok && ctx.ok;
+                send_us = ctx.send_us;
+                encode_us = esp_timer_get_time() - encode_start_us - send_us;
+            } else {
+                frame_ok = false;
+            }
+            esp_camera_fb_return(fb);
+            if (!frame_ok) {
+                result = ESP_FAIL;
+                break;
+            }
+            int64_t send_start_us = esp_timer_get_time();
+            result = httpd_resp_send_chunk(req, "\r\n", 2);
+            send_us += esp_timer_get_time() - send_start_us;
+            if (result != ESP_OK) {
+                ESP_LOGW(TAG, "video trailer send failed: %s errno=%d", esp_err_to_name(result),
+                         errno);
+                break;
+            }
         }
         frames++;
         stats.Record(capture_us, encode_us, send_us, timestamp_us);
         // Leave CPU and network capacity for full-duplex audio while intercom is active.
         int64_t frame_period_us = kFramePeriodUs;
-#if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+        frame_period_us = jpeg_quality == 65 ? 250000 : 0;
+        if (frame_period_us == 0) {
+            taskYIELD();
+            continue;
+        }
+#elif CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
         if (AudioBridge::IsDownlinkEnabled())
             frame_period_us = 125000;
 #endif
@@ -876,28 +1060,35 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "<!DOCTYPE html><html><head><meta charset='utf-8'>"
         "<meta name='viewport' content='width=device-width,initial-scale=1,user-scalable=no'>"
         "<title>图传遥控</title><link rel='icon' href='data:,'><style>[hidden]{display:none!important}"
-        "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;touch-action:none;user-select:none;-webkit-user-select:none}"
-        "body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:0;padding:8px;min-height:100vh;display:flex;flex-direction:column;align-items:center}"
+        "*{box-sizing:border-box;-webkit-tap-highlight-color:transparent;user-select:none;-webkit-user-select:none}"
+        "img,#joy,.wheelbar,button{touch-action:none}"
+        "body{background:#111;color:#eee;font-family:sans-serif;text-align:center;margin:0;padding:8px 8px calc(78px + env(safe-area-inset-bottom));min-height:100vh;min-height:100dvh;display:flex;flex-direction:column;align-items:center;overflow-x:hidden}"
         ".cam{width:100%;max-width:480px;background:#000;border-radius:10px;overflow:hidden;border:1px solid rgba(255,255,255,.15)}"
-        ".cam img{display:block;width:100%;height:clamp(160px,36vh,300px);object-fit:contain;background:#000}"
-        "#joy{position:relative;width:clamp(180px,30vh,240px);height:clamp(180px,30vh,240px);margin:12px auto;border-radius:50%;background:rgba(255,255,255,.05);border:2px solid rgba(255,255,255,.15);touch-action:none}"
+        ".cam img{display:block;width:100%;height:clamp(130px,28vh,260px);object-fit:contain;background:#000}"
+        "#joy{position:relative;width:clamp(140px,24vh,220px);height:clamp(140px,24vh,220px);margin:10px auto;border-radius:50%;background:rgba(255,255,255,.05);border:2px solid rgba(255,255,255,.15);touch-action:none}"
         "#knob{position:absolute;width:clamp(56px,10vh,80px);height:clamp(56px,10vh,80px);background:linear-gradient(135deg,#4ade80,#22c55e);border-radius:50%;top:50%;left:50%;transform:translate(-50%,-50%);box-shadow:0 4px 12px rgba(0,0,0,.5);pointer-events:none}"
         ".drive-row{display:flex;align-items:center;gap:8px;margin:6px 0;width:100%;max-width:480px;justify-content:center}"
         ".wheelcol{display:flex;flex-direction:column;align-items:center;gap:4px}"
-        ".wheelbar{width:18px;height:clamp(120px,22vh,170px);border-radius:10px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);position:relative;overflow:hidden}"
+        ".wheelbar{width:18px;height:clamp(90px,18vh,150px);border-radius:10px;background:rgba(255,255,255,.06);border:1px solid rgba(255,255,255,.1);position:relative;overflow:hidden}"
         ".wheelbar .midline{position:absolute;left:0;right:0;top:50%;height:1px;background:rgba(255,255,255,.25)}"
         ".wheelbar .fill{position:absolute;left:2px;right:2px;top:0;height:50%;background:linear-gradient(180deg,#4ade80,#22c55e);border-radius:8px;transform:scaleY(0);transform-origin:50% 100%}"
         ".wheelbar .fill.rev{top:50%;transform-origin:50% 0%;background:linear-gradient(180deg,#f97316,#ea580c)}"
         ".wheelval{font-size:11px;color:#94a3b8;min-width:34px;text-align:center}"
         ".wheeltag{font-size:11px;color:#64748b;font-weight:700}"
         ".row{display:flex;gap:8px;width:100%;max-width:480px;margin-top:4px}"
-        "button{flex:1;padding:14px;font-size:16px;border:none;border-radius:10px;color:#fff;background:#333}"
+        ".row.actions{position:fixed;left:50%;transform:translateX(-50%);width:min(calc(100% - 16px),480px);bottom:calc(6px + env(safe-area-inset-bottom));margin:0;z-index:6;background:#111;padding:6px 0}"
+        "button{flex:1 1 0;min-width:0;padding:12px 4px;font-size:clamp(12px,3.8vw,16px);border:none;border-radius:10px;color:#fff;background:#333;white-space:nowrap}"
         "#stop{background:#c33}"
         "#mode{background:#2867d2}"
         "</style></head><body>"
         "<h3 style='margin:4px 0 8px'>图传遥控</h3>"
         "<div id='tip' style='max-width:480px;font-size:12px;line-height:1.35;color:#fbbf24;min-height:16px;margin-bottom:6px'></div>"
         "<div class='cam'><img id='v' src=''></div>"
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+        "<div class='row'><button id='profileQuality' aria-pressed='false'>画质优先</button>"
+        "<button id='profileSpeed' aria-pressed='false'>帧率优先</button></div>"
+        "<div id='profileStatus' role='status' style='font-size:12px;min-height:18px;margin:4px'>正在读取画面设置…</div>"
+#endif
 #if CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
         "<div class='drive-row' hidden>"
 #else
@@ -908,16 +1099,17 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "<div class='wheelcol'><div class='wheeltag'>R</div><div class='wheelbar'><div class='midline'></div><div class='fill' id='fillR'></div></div><div class='wheelval' id='valR'>0</div></div>"
         "</div>"
         "<div class='row'>"
-        "<button id='talk'>🎙 对讲</button>"
+        "<button id='talk' disabled>🎙 声传已关闭</button>"
         "</div>"
-        "<div class='row'>"
+        "<div class='row actions'>"
         "<button id='rotate'>🔄 旋转</button>"
         "<button id='camToggle'>📷 关闭画面</button>"
         "<button id='exit'>⏏️ 退出</button>"
         "</div>"
         "<script>"
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
-        "var secureIntercom=true;"
+        // Camera-only test mode does not use getUserMedia, so Safari can stay on HTTP.
+        "var secureIntercom=false;"
 #else
         "var secureIntercom=false;"
 #endif
@@ -926,25 +1118,53 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
 #else
         "var driveEnabled=true;"
 #endif
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+        "var cameraProfiles=true;"
+#else
+        "var cameraProfiles=false;"
+#endif
+        "var camProfile='speed',camFramePeriod=0,camFrameStarted=0,profileRequest=0,profileBusy=false,profileTimer=null;"
+        "function clearProfileTimer(){if(profileTimer!==null){clearTimeout(profileTimer);profileTimer=null;}}"
         "var secureFrames=secureIntercom&&location.protocol==='https:';"
-        "var ws=null,drag=false,curS=0,curT=0,keepAlive=null,camOn=true;"
+        "var ws=null,drag=false,curS=0,curT=0,keepAlive=null,camOn=true,audioEnabled=false;"
         "var actx=null,talkOn=false,micStream=null,micSrc=null,proc=null,mute=null,playAt=0,upFrames=0,micRequest=0;"
         "function streamUrl(){return secureFrames?'https://'+location.host+'/frame':'http://'+location.hostname+':81/stream';}"
         "var vimg=document.getElementById('v'),imgOk=false,camRetry=null,camWatch=null,camRetryDelay=1000,pageLeaving=false;"
         "function clearCamWatch(){if(camWatch!==null){clearTimeout(camWatch);camWatch=null;}}"
         "function clearCamRetry(){clearCamWatch();if(camRetry!==null){clearTimeout(camRetry);camRetry=null;}}"
         "function openCamStream(){if(!camOn||pageLeaving)return;clearCamWatch();"
-        "vimg.src=streamUrl()+'?t='+Date.now();"
+        "camFrameStarted=Date.now();vimg.src=streamUrl()+'?t='+camFrameStarted;"
         "if(secureFrames){var timer=setTimeout(function(){if(camWatch!==timer)return;camWatch=null;"
         "vimg.removeAttribute('src');vimg.onerror();},8000);camWatch=timer;}}"
-        "function leaveCamPage(){pageLeaving=true;clearCamRetry();vimg.removeAttribute('src');stopTalk();}"
+        "function leaveCamPage(){pageLeaving=true;++profileRequest;clearProfileTimer();clearCamRetry();vimg.removeAttribute('src');stopTalk();}"
         "vimg.onerror=function(){clearCamWatch();imgOk=false;if(!camOn||pageLeaving||camRetry!==null)return;"
         "setTip('画面连接中断，正在重连…');"
         "var timer=setTimeout(function(){if(camRetry!==timer)return;camRetry=null;openCamStream();},camRetryDelay);"
         "camRetry=timer;camRetryDelay=Math.min(camRetryDelay*2,5000);};"
         "vimg.onload=function(){if(!camOn||pageLeaving)return;imgOk=true;clearCamRetry();camRetryDelay=1000;"
         "if(!talkOn||document.getElementById('tip').textContent==='画面连接中断，正在重连…')setTip('');"
-        "if(secureFrames){var timer=setTimeout(function(){if(camRetry!==timer)return;camRetry=null;openCamStream();},talkOn?20:0);camRetry=timer;}};"
+        "if(secureFrames){var delay=cameraProfiles?Math.max(0,camFramePeriod-(Date.now()-camFrameStarted)):(talkOn?20:0);"
+        "var timer=setTimeout(function(){if(camRetry!==timer)return;camRetry=null;openCamStream();},delay);camRetry=timer;}};"
+        "function profileButtons(busy){['profileSpeed','profileQuality'].forEach(function(id){document.getElementById(id).disabled=busy;});}"
+        "function requestCamProfile(profile){if(!cameraProfiles||pageLeaving||profileBusy)return;"
+        "var request=++profileRequest;profileBusy=true;profileButtons(true);"
+        "var status=document.getElementById('profileStatus');status.textContent=profile?'正在切换画面设置…':'正在读取画面设置…';"
+        "profileTimer=setTimeout(function(){if(pageLeaving||request!==profileRequest)return;profileTimer=null;++profileRequest;"
+        "profileBusy=false;profileButtons(false);status.textContent='画面设置超时，请重试';},8000);"
+        "fetch('/cam_mode?'+(profile?'profile='+encodeURIComponent(profile):'read=1'),{cache:'no-store'})"
+        ".then(function(response){if(!response.ok)throw new Error('HTTP '+response.status);return response.json();})"
+        ".then(function(state){if(pageLeaving||request!==profileRequest)return;"
+        "if(!state||(state.profile!=='speed'&&state.profile!=='quality')||"
+        "state.jpeg_quality!==(state.profile==='quality'?65:28)||state.frame_period_ms!==(state.profile==='quality'?250:0))throw new Error('invalid state');"
+        "camProfile=state.profile;camFramePeriod=state.frame_period_ms;"
+        "['speed','quality'].forEach(function(p){var b=document.getElementById(p==='speed'?'profileSpeed':'profileQuality');"
+        "b.setAttribute('aria-pressed',p===camProfile?'true':'false');b.style.background=p===camProfile?'#2867d2':'#333';});"
+        "status.textContent=camProfile==='quality'?'画质优先 · 目标 4 帧/秒':'帧率优先 · 全速图传';"
+        "}).catch(function(){if(pageLeaving||request!==profileRequest)return;status.textContent='画面设置失败，请重试';})"
+        ".then(function(){if(pageLeaving||request!==profileRequest)return;clearProfileTimer();profileBusy=false;profileButtons(false);});}"
+        "function setCamProfile(profile){if(profile==='speed'||profile==='quality')requestCamProfile(profile);}"
+        "if(cameraProfiles){document.getElementById('profileSpeed').onclick=function(){setCamProfile('speed');};"
+        "document.getElementById('profileQuality').onclick=function(){setCamProfile('quality');};requestCamProfile(null);}"
         "openCamStream();"
         "function ensureCtx(){if(actx)return actx;var AC=window.AudioContext||window.webkitAudioContext;if(!AC)return null;"
         "try{actx=new AC({sampleRate:16000});}catch(e){try{actx=new AC();}catch(e2){return null;}}"
@@ -1006,7 +1226,7 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "b.textContent=talkOn?'🎙 对讲中':'🎙 对讲';b.style.background=talkOn?'#c33':'#333';}"
         "function stopTalk(){talkOn=false;stopMic();setTalkUi();"
         "if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'audio_off'}));}"
-        "function toggleTalk(){if(talkOn){stopTalk();return;}"
+        "function toggleTalk(){if(!audioEnabled){setTip('声传已关闭');return;}if(talkOn){stopTalk();return;}"
         "if(secureIntercom&&location.protocol!=='https:'){"
         "location.href='https://'+location.hostname+'/cam';return;}"
         "if(!ws||ws.readyState!==1){setTip('⚠️ WebSocket 未连接，稍后再点');return;}"
@@ -1035,10 +1255,13 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "setTimeout(function(){location.href=secureFrames?'http://'+location.hostname+'/':'/';},300);};"
         // 关标签页 / 切后台 / 手机锁屏：来不及点"退出"，但 pagehide 里发的
         // 两个小帧通常还能送出去 → 设备立即停车 + 退出控制模式（屏幕回时钟）。
-        "window.addEventListener('pagehide',function(){leaveCamPage();"
+        "function closeCamPage(){if(pageLeaving)return;leaveCamPage();"
         "if(driveEnabled&&ws&&ws.readyState===1){try{ws.send(JSON.stringify({t:'stop'}));"
         "ws.send(JSON.stringify({t:'control_exit'}));}catch(e){}}"
-        "var w=ws;ws=null;try{if(w)w.close();}catch(e){}});"
+        "var w=ws;ws=null;try{if(w)w.close();}catch(e){}}"
+        // Refresh starts the new HTTPS response before pagehide; release the old session earlier.
+        "window.addEventListener('beforeunload',closeCamPage);"
+        "window.addEventListener('pagehide',closeCamPage);"
         "window.addEventListener('pageshow',function(e){if(e.persisted)location.reload();});"
         "var joy=document.getElementById('joy'),knob=document.getElementById('knob');"
         "function resetKnob(){knob.style.transform='translate(-50%,-50%)';}"
@@ -1086,14 +1309,28 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "</script></body></html>";
     httpd_resp_set_type(req, "text/html");
     const size_t page_len = strlen(PAGE);
-    for (size_t offset = 0; offset < page_len; offset += 4096) {
+    const int page_fd = httpd_req_to_sockfd(req);
+    const int64_t page_start_us = esp_timer_get_time();
+    ESP_LOGI(TAG, "/cam begin fd=%d internal_free=%u internal_largest=%u", page_fd,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    const size_t page_chunk_size = 4096;
+    for (size_t offset = 0; offset < page_len; offset += page_chunk_size) {
         const size_t remaining = page_len - offset;
-        esp_err_t result =
-            httpd_resp_send_chunk(req, PAGE + offset, remaining < 4096 ? remaining : 4096);
-        if (result != ESP_OK)
+        esp_err_t result = httpd_resp_send_chunk(
+            req, PAGE + offset, remaining < page_chunk_size ? remaining : page_chunk_size);
+        if (result != ESP_OK) {
+            ESP_LOGW(TAG, "/cam failed fd=%d offset=%u result=%s errno=%d elapsed_ms=%u",
+                     page_fd, (unsigned)offset, esp_err_to_name(result), errno,
+                     (unsigned)((esp_timer_get_time() - page_start_us) / 1000));
             return result;
+        }
     }
-    return httpd_resp_send_chunk(req, nullptr, 0);
+    const esp_err_t result = httpd_resp_send_chunk(req, nullptr, 0);
+    ESP_LOGI(TAG, "/cam end fd=%d bytes=%u result=%s elapsed_ms=%u", page_fd,
+             (unsigned)page_len, esp_err_to_name(result),
+             (unsigned)((esp_timer_get_time() - page_start_us) / 1000));
+    return result;
 }
 
 // 独立的流媒体 httpd（端口 81）：有自己的工作任务，MJPEG 编码不再阻塞控制通道
@@ -1146,7 +1383,7 @@ void RegisterCameraHandlers(httpd_handle_t server, void* webserver_ptr, bool sec
     httpd_uri_t cam_page = {
         .uri = "/cam", .method = HTTP_GET, .handler = cam_page_handler, .user_ctx = webserver_ptr};
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2 || CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
-    if (!secure)
+    if (!secure && AudioBridge::kCameraAudioEnabled)
         cam_page.handler = cam_redirect_handler;
 #endif
     httpd_uri_t cam_mode = {.uri = "/cam_mode",

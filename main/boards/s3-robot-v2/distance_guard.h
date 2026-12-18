@@ -49,6 +49,8 @@ public:
 
     // 前进是否被拦截（Motor2WD::Drive 的前进钩子调用这个）
     bool BlocksForward() const;
+    // Autonomous following requires a working guard and a recent clear ground sample.
+    bool ReadyForFollowing() const;
 
     // 探索模式等内部逻辑用的快速查询（不拼 JSON）
     int state() const { return state_; }

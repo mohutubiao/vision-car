@@ -4,8 +4,8 @@
 // 只把 Wire 换成本项目的 i2c_master，并去掉本用途用不到的
 // VCSEL 周期调节 / 时序预算重算等接口。
 //
-// 使用前提：I2C 总线已由别处创建（小车板上是 OLED 用的 I2C_NUM_0，
-// SDA=GPIO9 / SCL=GPIO8）。ESP32-C3 只有一个 I2C 控制器，**不能**再新建总线。
+// 使用前提：复用本板已创建的 OLED I2C_NUM_1（SDA=GPIO47 / SCL=GPIO48），
+// GY-530 接 3.3V；将已有总线句柄传入驱动，不要另建总线。
 #pragma once
 
 #include <cstddef>

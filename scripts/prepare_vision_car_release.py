@@ -36,7 +36,7 @@ def release_paths():
     tracked = subprocess.check_output(
         ["git", "-C", str(ROOT), "ls-files", "-z"],
     ).decode("utf-8").split("\0")
-    names = {name for name in tracked if name}
+    names = {name for name in tracked if name and name != "SOURCE_MANIFEST.sha256"}
     names.update(EXTRA_FILES)
     for directory in EXTRA_DIRS:
         names.update(path.relative_to(ROOT).as_posix()
@@ -45,6 +45,12 @@ def release_paths():
     for name in sorted(names):
         relative = Path(name)
         if any(part in EXCLUDED_DIRS for part in relative.parts):
+            continue
+        if relative.parts[:2] == ("main", "boards") and (
+            len(relative.parts) < 3 or relative.parts[2] not in {"common", "s3-robot-v2"}
+        ):
+            continue
+        if relative.name == "wy_private_config.h":
             continue
         if relative.suffix.lower() in EXCLUDED_SUFFIXES or relative.name.startswith(".env"):
             continue

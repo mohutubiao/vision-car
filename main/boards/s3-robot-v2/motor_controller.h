@@ -35,6 +35,7 @@ private:
     gpio_num_t rf_pin_;
     gpio_num_t rb_pin_;
     bool pwm_initialized_ = false;
+    bool power_inhibited_ = false;  // Protected by command_mutex_.
     esp_timer_handle_t auto_stop_timer_ = nullptr;  // 异步自动停（替代 vTaskDelay）
 
     // 命令发布和装饰所有权使用同一把锁；递归仅用于现有 Drive/Stop 调用链。
@@ -43,10 +44,27 @@ private:
     std::atomic<uint32_t> command_generation_{0};
     std::atomic<uint32_t> explicit_stop_generation_{0};
     uint32_t decoration_owner_ = 0;
+    int decoration_boost_duty_ = 0;
+    uint32_t follow_owner_ = 0;
+    int64_t follow_deadline_us_ = 0;
+    bool (*follow_safe_)() = nullptr;
+
+    // Pause keeps the lease; all ordinary commands revoke it in InvalidateDecoration.
+    void PauseFollowLocked() {
+        const uint32_t owner = follow_owner_;
+        auto safe = follow_safe_;
+        ApplyStop();
+        follow_owner_ = owner;
+        follow_safe_ = safe;
+        follow_deadline_us_ = 0;
+    }
     uint32_t sequence_commands_pending_ = 0;
 
     void InvalidateDecoration() {
         decoration_owner_ = 0;
+        follow_owner_ = 0;
+        follow_deadline_us_ = 0;
+        follow_safe_ = nullptr;
         command_generation_.fetch_add(1, std::memory_order_relaxed);
     }
 
@@ -277,13 +295,25 @@ private:
             else if (d < 0) a += (d - div + 1) / div;
             if (abs(d) <= div) a = t;
         };
-        step(lf_actual_, lf_target_);
-        step(lb_actual_, lb_target_);
+        // 仅装饰动作冷启动时临时提高 ramp 目标，按各轮错峰时间截止。
+        // 保留原目标，窗口结束后沿同一斜坡回落。
+        constexpr int kBoostMs = 40;
+        const bool boosting = decoration_owner_ != 0 && right_ramp_start_ms_ != 0 &&
+                              now_ms < right_ramp_start_ms_ + kBoostMs;
+        const int right_boost = boosting ? decoration_boost_duty_ : 0;
+        const int left_boost = now_ms < right_ramp_start_ms_ - kRightStaggerMs + kBoostMs
+                                   ? right_boost : 0;
+        auto target = [](int duty, int boost) {
+            return duty > 0 && duty < boost ? boost : duty;
+        };
+        step(lf_actual_, target(lf_target_, left_boost));
+        step(lb_actual_, target(lb_target_, left_boost));
         if (right_active) {
-            step(rf_actual_, rf_target_);
-            step(rb_actual_, rb_target_);
+            step(rf_actual_, target(rf_target_, right_boost));
+            step(rb_actual_, target(rb_target_, right_boost));
         }
         WriteAll(right_active);
+        if (boosting) return;
 
         // 全部到 target 之后怎么处理 timer —— 三种情况
         //   ① 全零（已停车）      → 停表，省电
@@ -375,6 +405,10 @@ private:
 
     void SafetyTick() {
         std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        if (follow_owner_ != 0 && follow_deadline_us_ != 0 &&
+            (esp_timer_get_time() >= follow_deadline_us_ || !follow_safe_ || !follow_safe_())) {
+            PauseFollowLocked();
+        }
         if (forward_block_hook_ == nullptr) return; // 没挂钩子（无传感器板型）
         // ⚠️ 用**意图**判断，不用展开后的通道值（见 drive_v_l_ 说明：
         //   invert 接线修正会把前进算成 0，导致复查整个失效）。
@@ -403,6 +437,7 @@ public:
     //   ⚠️ 必须是 public：板级 InitializeTools() 里要调（上面的 SafetyTick/SafetyCb
     //   保持私有，它们只被 esp_timer 回调使用）。
     void StartSafetyTimer() {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
         if (safety_timer_) return;                  // 幂等
         const esp_timer_create_args_t args = {
             .callback = &Motor2WD::SafetyCb,
@@ -436,6 +471,10 @@ private:
     //     · 同向调速/转向      div=1 立即到位          ← 零延迟，日常手感
     // ───────────────────────────────────────────────────────────
     void ApplyTarget(int lf, int lb, int rf, int rb) {
+        if (power_inhibited_) {
+            ApplyStop();
+            return;
+        }
         // ─── 全局速度上限（唯一的收口点，见上面 s_speed_limit_pct_ 的说明）──
         if (s_speed_limit_pct_ < 100) {
             lf = lf * s_speed_limit_pct_ / 100;
@@ -674,6 +713,13 @@ public:
         ApplyStop(true);
     }
 
+    void SetPowerInhibited(bool inhibited) {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        power_inhibited_ = inhibited;
+        if (inhibited)
+            Stop();
+    }
+
     uint32_t CommandGeneration() const {
         return command_generation_.load(std::memory_order_relaxed);
     }
@@ -686,7 +732,7 @@ public:
     uint32_t TryDrive(int steer, uint32_t expected_generation) {
         std::unique_lock<std::recursive_mutex> lock(command_mutex_, std::try_to_lock);
         if (!lock.owns_lock() || !pwm_initialized_ || CommandGeneration() != expected_generation ||
-            sequence_commands_pending_ != 0 || SequenceRunning() || IsMoving()) {
+            sequence_commands_pending_ != 0 || SequenceRunning() || IsMoving() || follow_owner_ != 0) {
             return 0;
         }
         if (steer < -55)
@@ -696,6 +742,9 @@ public:
         if (steer > -30 && steer < 30)
             return 0;
         DriveImpl(steer, 0);
+        if (stopped_) return 0;
+        constexpr int kBoostDuty = 44;
+        decoration_boost_duty_ = kBoostDuty * GetSpeedLimitPct() / 100;
         uint32_t token = command_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
         if (token == 0)
             token = command_generation_.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -710,6 +759,80 @@ public:
             return false;
         if (token != 0 && decoration_owner_ == token)
             ApplyStop();
+        return true;
+    }
+
+    // Follow leases never reacquire themselves after any explicit command. Replacement
+    // is allowed only with the still-current previous lease, under this same mutex.
+    uint32_t BeginFollow(uint32_t expected_generation, bool (*safe)(), uint32_t previous = 0) {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        if (!pwm_initialized_ || power_inhibited_ || !safe || !safe() ||
+            sequence_commands_pending_ != 0 || SequenceRunning())
+            return 0;
+        if (previous != 0 && follow_owner_ == previous && CommandGeneration() == expected_generation) {
+            ApplyStop();
+        } else if (CommandGeneration() != expected_generation || IsMoving() || follow_owner_ != 0) {
+            return 0;
+        }
+        StartSafetyTimer();
+        if (!safety_timer_ || !esp_timer_is_active(safety_timer_))
+            return 0;
+        InvalidateDecoration();
+        uint32_t token = CommandGeneration();
+        if (token == 0) {
+            command_generation_.fetch_add(1, std::memory_order_relaxed);
+            token = CommandGeneration();
+        }
+        follow_owner_ = token;
+        follow_safe_ = safe;
+        return token;
+    }
+
+    bool FollowOwned(uint32_t token) {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        return token != 0 && follow_owner_ == token;
+    }
+
+    void PauseFollow(uint32_t token) {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        if (token != 0 && follow_owner_ == token) PauseFollowLocked();
+    }
+
+    void EndFollow(uint32_t token) {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        if (token != 0 && follow_owner_ == token) ApplyStop();
+    }
+
+    // 90ms requested pulse + 50ms independent safety tick <= 140ms nominal.
+    // Capture timestamp is rechecked after acquiring the command lock.
+    bool FollowPulse(uint32_t token, int steer, int throttle, int64_t frame_us, int64_t run_until_us) {
+        std::lock_guard<std::recursive_mutex> lock(command_mutex_);
+        if (token == 0 || follow_owner_ != token) return false;
+        const int64_t now = esp_timer_get_time();
+        if (power_inhibited_ || !follow_safe_ || !follow_safe_() ||
+            !safety_timer_ || !esp_timer_is_active(safety_timer_) ||
+            frame_us <= 0 || frame_us > now || now - frame_us > 250000 || now >= run_until_us ||
+            throttle < 0 || throttle > 35 || steer < -45 || steer > 45 ||
+            (throttle != 0 && abs(Expo(steer)) > throttle)) {
+            PauseFollowLocked();
+            return false;
+        }
+        if (throttle == 0 && steer == 0) {
+            PauseFollowLocked();
+            return true;
+        }
+        // Leave a full safety-tick margin before the frame/run expires.
+        int64_t deadline = now + 90000;
+        if (deadline > frame_us + 200000) deadline = frame_us + 200000;
+        if (deadline > run_until_us - 50000) deadline = run_until_us - 50000;
+        if (deadline <= now) {
+            PauseFollowLocked();
+            return false;
+        }
+        // DriveImpl can reject through existing safety hooks and revoke the lease.
+        DriveImpl(steer, throttle);
+        if (follow_owner_ != token) return false;
+        follow_deadline_us_ = deadline;
         return true;
     }
 

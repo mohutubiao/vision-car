@@ -58,6 +58,7 @@ private:
     AudioCodec* codec_ = nullptr;
     std::string last_detected_wake_word_;
     std::atomic<bool> running_ = false;
+    bool reset_pending_ = false;  // Protected by input_buffer_mutex_.
     std::vector<int16_t> input_buffer_;
     std::mutex input_buffer_mutex_;
 

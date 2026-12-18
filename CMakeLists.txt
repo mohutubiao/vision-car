@@ -11,3 +11,9 @@ idf_build_set_property(MINIMAL_BUILD ON)
 
 set(PROJECT_VER "2.4.2")
 project(xiaozhi)
+
+idf_build_get_property(project_sdkconfig_cmake SDKCONFIG_CMAKE)
+include("${project_sdkconfig_cmake}")
+if(CONFIG_BOARD_TYPE_S3_ROBOT_V2)
+    include(${CMAKE_CURRENT_LIST_DIR}/scripts/s3_robot_v2_transport.cmake)
+endif()

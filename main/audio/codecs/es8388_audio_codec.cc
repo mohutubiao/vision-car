@@ -73,6 +73,12 @@ Es8388AudioCodec::Es8388AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
 Es8388AudioCodec::~Es8388AudioCodec() {
     ESP_ERROR_CHECK(esp_codec_dev_close(output_dev_));
     esp_codec_dev_delete(output_dev_);
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // close() disables RX unconditionally for an open input device.
+    if (input_device_opened_ && !input_enabled_) {
+        ESP_ERROR_CHECK(data_if_->enable(data_if_, ESP_CODEC_DEV_TYPE_IN, true));
+    }
+#endif
     ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));
     esp_codec_dev_delete(input_dev_);
 
@@ -146,6 +152,15 @@ void Es8388AudioCodec::EnableInput(bool enable) {
     if (enable == input_enabled_) {
         return;
     }
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // Fixed duplex format: stop RX DMA while idle, but keep the device open.
+    // Reopening calls set_fmt(), which disables the already stopped RX again.
+    if (input_device_opened_) {
+        ESP_ERROR_CHECK(data_if_->enable(data_if_, ESP_CODEC_DEV_TYPE_IN, enable));
+        AudioCodec::EnableInput(enable);
+        return;
+    }
+#endif
     if (enable) {
         esp_codec_dev_sample_info_t fs = {
             .bits_per_sample = 16,
@@ -158,6 +173,9 @@ void Es8388AudioCodec::EnableInput(bool enable) {
             fs.channel_mask |= ESP_CODEC_DEV_MAKE_CHANNEL_MASK(1);
         }
         ESP_ERROR_CHECK(esp_codec_dev_open(input_dev_, &fs));
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+        input_device_opened_ = true;
+#endif
         if (input_reference_) {
             uint8_t gain = (11 << 4) + 0;
             ctrl_if_->write_reg(ctrl_if_, 0x09, 1, &gain, 1);

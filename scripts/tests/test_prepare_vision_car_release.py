@@ -28,6 +28,7 @@ class ReleaseInputTests(unittest.TestCase):
             (root / "LICENSE").write_text("license", encoding="utf-8")
             result = self.collect(root, [
                 "LICENSE", ".env.local", "main/web_server/certs/prvtkey.pem",
+                "main/boards/s3-robot-v2/wy_private_config.h",
                 ".github/workflows/build.yml", "main/boards/zhengchen-toy/config.json",
                 "main/boards/s3-robot/config.json", "old.elf", "capture.log",
             ])

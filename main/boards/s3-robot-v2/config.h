@@ -95,9 +95,13 @@
 
 // ─────────────────────────────────────────────────
 //  按键 / 电池
-//  GPIO0 不用于唤醒 / 打断；仍是下载绑带脚，上电 / 复位时不要按住。
-//  IO9 不再用作唤醒键，音量 ADC 也不初始化。
-#define VOLUME_ADC_GPIO GPIO_NUM_9     // 已停用
+//  GPIO0 按下即停车；单击对话，双击切表情包并设 60% 音量。下载绑带脚，复位时不要按住。
+//  GPIO9 两个分压键共用唤醒 / 打断功能，电压范围沿用 MiniCam 参考接线。
+#define BOOT_BUTTON_GPIO GPIO_NUM_0
+#define CHAT_KEY_ADC_CHANNEL ADC_CHANNEL_8  // ESP32-S3 ADC1, GPIO9
+#define CHAT_KEY_LOW_MAX_MV 700
+#define CHAT_KEY_HIGH_MIN_MV 900
+#define CHAT_KEY_HIGH_MAX_MV 3000
 #define BATTERY_ADC_GPIO GPIO_NUM_3    // 电量监测
 #define CHARGE_DETECT_GPIO GPIO_NUM_4  // 充电监测
 

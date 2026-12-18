@@ -356,22 +356,6 @@ _BOARDS_DIR = Path("main/boards")
 _DISPLAY_STYLE_SYMBOLS = {
     "default": "CONFIG_USE_DEFAULT_MESSAGE_STYLE",
     "wechat": "CONFIG_USE_WECHAT_MESSAGE_STYLE",
-    "emote": "CONFIG_USE_EMOTE_MESSAGE_STYLE",
-}
-_DYNAMIC_CAMERA_MIRROR_BOARD_CONFIGS = {
-    # These boards intentionally change orientation at runtime according to the
-    # detected sensor or persisted device state. A compile-time override would
-    # be misleading because that runtime decision would win afterwards.
-    "CONFIG_BOARD_TYPE_DF_S3_AI_CAM",
-    "CONFIG_BOARD_TYPE_ESP_SPARKBOT",
-    "CONFIG_BOARD_TYPE_M5STACK_ATOM_S3R_CAM_M12_ECHO_BASE",
-    "CONFIG_BOARD_TYPE_SEEED_STUDIO_SENSECAP_WATCHER",
-}
-_OPTIONAL_CAMERA_ENABLE_SYMBOLS = {
-    # ESP-VOCAT only constructs EspVideo when its optional USB UVC transport
-    # is enabled. Do not advertise mirror controls for the camera-less default
-    # build, but expose them automatically for an explicitly enabled variant.
-    "CONFIG_BOARD_TYPE_ESP_VOCAT": "CONFIG_ESP_VIDEO_ENABLE_USB_UVC_VIDEO_DEVICE",
 }
 
 
@@ -490,13 +474,10 @@ def _build_option_definitions(
     # no-display boards deliberately do not expose a selector that has no effect.
     if re.search(r"\b[A-Za-z0-9_]*LcdDisplay\b", source):
         style_choice = _kconfig_choice("DISPLAY_STYLE")
-        emote_boards = _kconfig_config_board_dependencies("USE_EMOTE_MESSAGE_STYLE")
         style_choices = [
             {"value": "default", "label": "Default"},
             {"value": "wechat", "label": "WeChat"},
         ]
-        if board_config in emote_boards:
-            style_choices.append({"value": "emote", "label": "Emote animation"})
         style_default = "default"
         selected_style = _selected_choice_default(style_choice, assignments)
         for value, symbol in _DISPLAY_STYLE_SYMBOLS.items():
@@ -547,15 +528,7 @@ def _build_option_definitions(
             ],
         })
 
-    camera_enable_symbol = _OPTIONAL_CAMERA_ENABLE_SYMBOLS.get(board_config)
-    has_common_camera = (
-        ("new Esp32Camera" in source or "new EspVideo" in source)
-        and (
-            camera_enable_symbol is None
-            or assignments.get(camera_enable_symbol) == "y"
-        )
-    )
-    if has_common_camera and board_config not in _DYNAMIC_CAMERA_MIRROR_BOARD_CONFIGS:
+    if "new Esp32Camera" in source or "new EspVideo" in source:
         definitions.extend((
             {"key": "camera_hmirror", "type": "boolean", "default": False},
             {"key": "camera_vflip", "type": "boolean", "default": False},
@@ -717,16 +690,16 @@ def _detect_idf_version() -> tuple[int, int, int]:
 
 
 def _detect_idf_version_for_listing() -> tuple[int, int, int]:
-    """Detect IDF when available, otherwise list the preferred IDF 6.0 variants."""
+    """Detect IDF when available, otherwise list the V2 release variant."""
     try:
         return _detect_idf_version()
     except RuntimeError:
-        version = ".".join(str(part) for part in _DEFAULT_IDF_VERSION)
+        version = "5.5.4"
         print(
             f"[WARN] ESP-IDF is not active; listing variants for ESP-IDF {version}.",
             file=sys.stderr,
         )
-        return _DEFAULT_IDF_VERSION
+        return (5, 5, 4)
 
 
 def _version_matches(version: tuple[int, int, int], expression: str) -> bool:
@@ -790,6 +763,7 @@ def _get_board_display_name(
 def _collect_variants(
     config_filename: str = "config.json",
     idf_version: tuple[int, int, int] = (6, 0, 0),
+    board_filter: str | None = None,
 ) -> list[dict[str, Any]]:
     """Traverse all boards under main/boards, collect variant information.
 
@@ -803,7 +777,8 @@ def _collect_variants(
     name_owners: dict[str, str] = {}
     identity_owners: dict[tuple[str, str], str] = {}
 
-    for cfg_path in sorted(_BOARDS_DIR.rglob(config_filename)):
+    search_dir = _BOARDS_DIR / board_filter if board_filter else _BOARDS_DIR
+    for cfg_path in sorted(search_dir.rglob(config_filename)):
         board_dir = cfg_path.parent
         if board_dir.name == "common":
             continue
@@ -937,6 +912,14 @@ def _collect_variants(
     return sorted(variants, key=lambda variant: (variant["board"], variant["name"]))
 
 
+def _collect_build_variants(
+    config_filename: str = "config.json",
+    idf_version: tuple[int, int, int] = (6, 0, 0),
+) -> list[dict[str, Any]]:
+    """Collect the V2-only build matrix used by CLI and CI."""
+    return _collect_variants(config_filename, idf_version, board_filter="s3-robot-v2")
+
+
 def _select_variants_for_changes(
     variants: list[dict[str, str]], changed_files: list[str]
 ) -> list[dict[str, str]]:
@@ -985,6 +968,8 @@ def _select_variants_for_changes(
 def _find_board_config_candidates(board_type: str) -> list[str]:
     """Find all CONFIG_BOARD_TYPE_xxx candidates for the given board_type."""
     board_path = board_type.strip("/")
+    if board_path == "s3-robot-v2":
+        return ["CONFIG_BOARD_TYPE_S3_ROBOT_V2"]
     lines = Path("main/CMakeLists.txt").read_text(encoding="utf-8").splitlines()
     candidates: list[str] = []
     branch_symbol: Optional[str] = None
@@ -1666,7 +1651,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         ):
             parser.error("--select-changed cannot be combined with build or list options")
         idf_version = _detect_idf_version_for_listing()
-        variants = _collect_variants(config_filename=args.config, idf_version=idf_version)
+        variants = _collect_build_variants(config_filename=args.config, idf_version=idf_version)
         selected = _select_variants_for_changes(variants, sys.stdin.read().splitlines())
         print(json.dumps(selected))
         return
@@ -1735,7 +1720,7 @@ def main(argv: Optional[list[str]] = None) -> None:
                 "list options"
             )
         idf_version = _detect_idf_version_for_listing()
-        variants = _collect_variants(config_filename=args.config, idf_version=idf_version)
+        variants = _collect_build_variants(config_filename=args.config, idf_version=idf_version)
         if args.json:
             print(json.dumps(variants))
         else:
@@ -1771,7 +1756,7 @@ def main(argv: Optional[list[str]] = None) -> None:
         print(f"[ERROR] board_type {board_type_input} not found in main/CMakeLists.txt", file=sys.stderr)
         sys.exit(1)
 
-    variants_all = _collect_variants(config_filename=args.config, idf_version=idf_version)
+    variants_all = _collect_build_variants(config_filename=args.config, idf_version=idf_version)
 
     if board_type_input == "all":
         selected_variants = variants_all

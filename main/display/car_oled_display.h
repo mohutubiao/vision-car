@@ -16,6 +16,7 @@
 #include <freertos/semphr.h>
 #include <atomic>
 #include <cstdint>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -55,6 +56,11 @@ private:
 
     SemaphoreHandle_t lock_ = nullptr;
     esp_timer_handle_t refresh_timer_ = nullptr;
+    // Owned by lock_; sleeping retains a 1s wake check instead of animation ticks.
+    bool idle_power_save_ = false;
+    uint64_t refresh_period_us_ = 60 * 1000;
+    bool HasCriticalUi() const;
+    bool ApplyIdlePowerSave(bool enabled);  // Caller holds lock_.
     // 刷屏任务：esp_timer 回调只负责 notify，真正的 I2C 传输（~23ms 阻塞）在
     //   低优先级任务里做，避免高优先级 timer 任务把音频/唤醒词按在地上摩擦。
     TaskHandle_t refresh_task_ = nullptr;
@@ -63,7 +69,7 @@ private:
     // 显示状态
     std::atomic<bool> dirty_{true};           // framebuffer 有改动需要推
     std::atomic<bool> animated_mode_{false};   // true=表情模式, false=时钟模式
-    std::atomic<int>  emotion_idx_{0};         // (旧 8-idx 映射，已由 EmotionFace 取代)
+    std::atomic<int>  emotion_idx_{0};         // Classic RoboEyes mood index
     std::atomic<uint32_t> last_change_ms_{0};  // 上次状态改变时间
     std::atomic<bool> clock_synced_{false};    // NTP 同步后置 true
     std::atomic<bool> wifi_connected_{false};
@@ -87,6 +93,17 @@ private:
     char status_text_[32] = {0};               // 状态文字（表情下方一行）
     char song_name_[192] = {0};
     char music_lyrics_[4096] = {0};  // Bounded received lyrics; never synthesized
+    // Latest cue wins. Track changes under lock_ invalidate even an in-flight copy.
+    struct TimedLyrics {
+        uint32_t generation;
+        char current[128];
+        char preview[128];
+    };
+    std::atomic<uint32_t> lyrics_generation_{0};
+    std::mutex timed_lyrics_mutex_;
+    TimedLyrics timed_lyrics_{};
+    bool timed_lyrics_pending_ = false;
+    void ApplyTimedLyrics();  // Render tick holds lock_.
     int song_w_ = 0;
     std::vector<uint16_t> lyrics_lines_;
     std::vector<uint16_t> cfg_lines_;
@@ -223,6 +240,17 @@ public:
     //      表情模式下早已不渲染（中文用 6x8 字体会画成实心方块，2026-10-19 移除）。
     //   这里用 DrawUtf8String（font_puhui_14_1）才画得出中文。
     //   典型用途：开机早期按 BOOT 提示"网络连接中"，别让用户以为死机了。
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    enum class ReleasePage { None, LowBattery, Updating, Complete };
+    bool SetReleasePage(ReleasePage page);
+    void SetReleaseProgress(int percent) { release_percent_.store(percent); }
+private:
+    std::atomic<int> release_percent_{0};
+    int rendered_release_percent_ = -1;
+    ReleasePage release_page_ = ReleasePage::None;
+    int64_t release_until_ms_ = 0;
+public:
+#endif
     void ShowNotice(const char* text, int duration_ms = 3000);
 
 private:
@@ -236,6 +264,9 @@ private:
     void DrawRoundRectFill(int x, int y, int w, int h, int r, bool on = true);  // 实心圆角矩形
     void DrawTriangleFill(int x0,int y0,int x1,int y1,int x2,int y2, bool on = true);  // 实心三角形（眼皮）
     void PushFrame();        // framebuffer → SSD1306
+    // Caller holds lock_ for panel setup and renderer cache invalidation.
+    bool InitializePanel(esp_lcd_panel_handle_t panel);
+    void InvalidatePanelFrame();
 
     static void RefreshTimerCb(void* arg);
 
@@ -247,6 +278,12 @@ public:
     CarOledDisplay(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel,
                 int width, int height, bool mirror_x, bool mirror_y);
     ~CarOledDisplay();
+
+    // Main-task board polling: true means idle-eligible AND panel/timer state applied.
+    // Critical UI wakes/refuses sleep and returns false even for enabled=false, so
+    // the board restarts its idle interval. Errors are retryable (100ms lock wait).
+    // Keeps panel/bus/UI alive; critical UI can wake independently of board polling.
+    bool SetIdlePowerSave(bool enabled);
 
     // 主动刷新（外部也可以调，比如 NTP 同步后）
     void ForceRefresh() { dirty_ = true; }
@@ -303,14 +340,21 @@ public:
     virtual void SetMusicMode(bool on) override;
     virtual void SetSongName(const char* name) override;
     void SetMusicLyrics(const char* lyrics) override;
+    bool SetTimedLyrics(const char* current, const char* preview);
     void FeedPlaybackPcm(const int16_t* pcm, size_t count, int sample_rate) override;
     virtual void SetSpeaking(bool on) override;           // 说话中 → 嘴跟着动
     void RenderMusic();                             // 歌名、真实频谱、收到的歌词
     void RenderTick();                              // 统一渲染入口（timer + 主循环）
 
-    // 运行期补挂屏幕：开机时 0x3C 没 ACK → 先用 nullptr 占位，之后线/供电恢复
-    //   （或用户重新插好）由板级 recovery 任务调这个函数接管，不需要重启。
-    void AttachPanel(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel);
+    // Reinitialize an existing panel in place; preserves UI content and shared I2C.
+    // Returns true after panel setup succeeds and a full frame is queued for refresh.
+    // Without a reset GPIO, this cannot hardware-reset or power-cycle the OLED.
+    bool ReinitializePanel();
+
+    // Attach new caller-owned candidate handles to an empty display after checked setup.
+    // Success borrows both handles until detached; caller must keep them alive.
+    // Failure leaves display state unchanged; caller may delete the candidates.
+    bool AttachPanel(esp_lcd_panel_io_handle_t panel_io, esp_lcd_panel_handle_t panel);
     // 换屏/重建前先摘掉：避免渲染线程继续往已释放的 panel 写
     void DetachPanel();
     // 面板是否需要用重建：panel 为空（没挂上）或连续推送失败过多（花屏/掉线）

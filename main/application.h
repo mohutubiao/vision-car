@@ -7,6 +7,7 @@
 #include <esp_timer.h>
 
 #include <string>
+#include <string_view>
 #include <mutex>
 #include <deque>
 #include <memory>
@@ -36,6 +37,8 @@ class WebServer;  // 前置声明：web_server_ 成员
 #define MAIN_EVENT_STOP_LISTENING       (1 << 11)
 #define MAIN_EVENT_STATE_CHANGED        (1 << 12)
 #define MAIN_EVENT_PLAYBACK_DRAINED     (1 << 13)
+#define MAIN_EVENT_WY_DONE              (1 << 15)
+#define MAIN_EVENT_PERFORMANCE_CHANGED  (1 << 14)
 
 
 enum AecMode {
@@ -90,6 +93,9 @@ public:
 
     void AbortSpeaking(AbortReason reason);
     void UpdateMusicInfo(const std::string& title, bool playing, const std::string& lyric);
+    // Thread-safe FIFO updates. Nonempty sound borrows immutable embedded flash;
+    // its storage must remain valid for the audio service lifetime. Empty stops.
+    void SetExplorationMusic(std::string_view sound);
 
     // ── 外部（语音 MCP / 网页）电机动作忙窗口 ──────────────────────────
     //   Why：服务端每条 llm 消息都会带 emotion，收到后本类会调
@@ -107,6 +113,13 @@ public:
     //   避免"关画面但没退出控制模式"就提前恢复，或反过来。
     void NotifyControlMode(bool on);
     void NotifyVideoStream(bool on);
+    bool IsPerformanceMode() const { return perf_active_.load(); }
+
+    // Thread-safe request; application changes run on the main task.
+    void SetGreenFollowActive(bool active);
+    // Main-task-only synchronous preparation, to be called before starting the runner.
+    bool BeginGreenFollow();
+    bool GreenFollowReady() const { return green_follow_ready_.load(); }
 
     // 图传页音频（车→手机监听 / 手机→车对讲）
     void SetAudioMonitorSink(std::function<void(std::vector<int16_t>&&)> sink);
@@ -117,6 +130,12 @@ public:
      * Sends MAIN_EVENT_TOGGLE_CHAT to be handled in Run()
      */
     void ToggleChatState();
+#ifdef CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // Main task only. Preserve the press intent across a blocking channel open.
+    void HandleConversationKey(DeviceState pressed_state);
+    bool StartWyMusic(const std::string& query);
+    bool StopWyMusic();
+#endif
 
     /**
      * Start listening (event-based, thread-safe)
@@ -134,6 +153,8 @@ public:
     void WakeWordInvoke(const std::string& wake_word);
     bool UpgradeFirmware(const std::string& url, const std::string& version = "");
     bool CanEnterSleepMode();
+    // Main task only: includes local playback and robot/video activity.
+    bool CanEnterIdlePowerSave();
     void SendMcpMessage(const std::string& payload);
     void RegisterMcpBroadcastCallback(std::function<void(const std::string&)> callback);
     void SetAecMode(AecMode mode);
@@ -194,6 +215,33 @@ private:
     std::atomic<bool> perf_control_{false};
     std::atomic<bool> perf_stream_{false};
     std::atomic<bool> perf_active_{false};
+
+    std::atomic<bool> green_follow_desired_{false};
+    std::atomic<bool> green_follow_active_{false};
+    std::atomic<bool> green_follow_ready_{false};
+    std::atomic<uint32_t> green_follow_generation_{0};
+    bool BeginGreenFollowOnMainTask(uint32_t generation);
+    void EndGreenFollowOnMainTask();
+
+    std::atomic<bool> exploration_music_active_{false};
+    // Suspends late server events until an explicit new voice session starts.
+    std::atomic<bool> voice_session_suspended_{false};
+    std::atomic<uint32_t> audio_session_generation_{0};
+    std::atomic<bool> wy_busy_{false};
+#ifdef CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    std::atomic<bool> wy_active_{false};
+    std::string wy_query_;
+    std::function<void()> wy_after_stop_;
+    void RunWyMusic();
+    void FinishWyMusic();
+#endif
+    bool IsVoiceInputBlocked() const {
+        return wy_busy_.load() || exploration_music_active_.load() || perf_active_.load() ||
+               green_follow_desired_.load() || green_follow_active_.load();
+    }
+    void ScheduleExplorationAudioClose(uint32_t generation);
+    void ApplyExplorationMusic(std::string_view sound);
+    std::atomic<uint32_t> exploration_wake_generation_{0};
 
 
     // Event handlers

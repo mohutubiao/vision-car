@@ -18,6 +18,13 @@
 #include "lvgl_theme.h"
 #include "lvgl_display.h"
 
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+#include <atomic>
+#include <new>
+#include <esp_heap_caps.h>
+#include <freertos/idf_additions.h>
+#endif
+
 #define TAG "MCP"
 
 McpServer::McpServer() {
@@ -517,6 +524,10 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
         return;
     }
 
+    if (tool_name.rfind("self.music.", 0) == 0) {
+        ESP_LOGI(TAG, "Incoming tool call: %s", tool_name.c_str());
+    }
+
     PropertyList arguments = (*tool_iter)->properties();
     try {
         for (auto& argument : arguments) {
@@ -546,6 +557,59 @@ void McpServer::DoToolCall(int id, const std::string& tool_name, const cJSON* to
         ReplyError(id, e.what());
         return;
     }
+
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    if (tool_name == "self.camera.take_photo") {
+        // Capture/Explain share camera state; allow only one request at a time.
+        static std::atomic<bool> camera_busy{false};
+        if (camera_busy.exchange(true)) {
+            ReplyError(id, "Camera is busy");
+            return;
+        }
+
+        struct CameraCall {
+            McpServer* server;
+            int id;
+            McpTool* tool;
+            PropertyList arguments;
+
+            // Xtensa needs a caller frame to unwind into a catch handler when the
+            // FreeRTOS task-function wrapper is disabled in release builds.
+            __attribute__((noinline)) void Run() {
+                try {
+                    server->ReplyResult(id, tool->Call(arguments));
+                } catch (const std::exception& e) {
+                    ESP_LOGE(TAG, "tools/call: %s", e.what());
+                    server->ReplyError(id, e.what());
+                } catch (...) {
+                    ESP_LOGE(TAG, "tools/call: Unknown camera exception");
+                    server->ReplyError(id, "Unknown camera exception");
+                }
+            }
+        };
+        auto* call = new (std::nothrow) CameraCall{this, id, *tool_iter, std::move(arguments)};
+        if (call == nullptr) {
+            camera_busy.store(false);
+            ReplyError(id, "Failed to allocate camera call");
+            return;
+        }
+
+        auto worker = [](void* context) {
+            auto* call = static_cast<CameraCall*>(context);
+            call->Run();
+            delete call;
+            camera_busy.store(false);
+            vTaskDeleteWithCaps(nullptr);
+        };
+        if (xTaskCreateWithCaps(worker, "mcp_camera", 8192, call, 1, nullptr,
+                                MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+            delete call;
+            camera_busy.store(false);
+            ReplyError(id, "Failed to create camera task");
+        }
+        return;
+    }
+#endif
 
     // Use main thread to call the tool
     auto& app = Application::GetInstance();

@@ -8,6 +8,7 @@
 #include <chrono>
 #include <mutex>
 #include <functional>
+#include <string_view>
 
 #include <freertos/FreeRTOS.h>
 #include <freertos/task.h>
@@ -99,6 +100,8 @@ struct AudioTask {
     AudioTaskType type;
     std::vector<int16_t> pcm;
     uint32_t timestamp = 0;
+    // Zero denotes foreground PCM; looping PCM has independent cancellation.
+    uint32_t looping_generation = 0;
 };
 
 struct DebugStatistics {
@@ -146,6 +149,15 @@ public:
     bool PushPacketToDecodeQueue(std::unique_ptr<AudioStreamPacket> packet, bool wait = false);
     std::unique_ptr<AudioStreamPacket> PopPacketFromSendQueue();
     void PlaySound(const std::string_view& sound);
+    // Borrow immutable embedded Ogg storage, including across in-flight decode.
+    // Same-view registration is idempotent; disabling preserves the compressed cursor.
+    void SetLoopingSound(const std::string_view& sound);
+    void EnableLoopingSoundPlayback(bool enable);
+    // Suppress foreground playback and capture unless wake-only capture is opted in.
+    void SetExclusivePlayback(bool enable);
+    // Explicit exploration exception; also enables/disables wake detection.
+    // Call after exclusive entry, and disable before leaving exploration.
+    void SetExclusiveWakeWordDetection(bool enable);
     bool ReadAudioData(std::vector<int16_t>& data, int sample_rate, int samples);
     void ResetDecoder();
     void SetModelsList(srmodel_list_t* models_list);
@@ -222,6 +234,24 @@ private:
     void CheckAndUpdateAudioPowerState();
     bool IsPlaybackDrainedLocked() const;
     bool MarkPlaybackDrainedLocked();
+    void InvalidateLoopingSoundLocked(bool rewind = true);
+    bool CanDecodeLoopingSoundLocked() const;
+
+    std::string_view looping_sound_;
+    std::vector<std::string_view> looping_packets_;
+    size_t looping_packet_index_ = 0;
+    uint32_t looping_generation_ = 0;
+    bool looping_playback_enabled_ = false;
+    // Serialize input controls against exclusive transitions, never held by callbacks.
+    std::mutex input_control_mutex_;
+    std::atomic<bool> exclusive_playback_{false};
+    std::atomic<bool> exclusive_wake_word_enabled_{false};
+    void EnableWakeWordDetectionLocked(bool enable);
+    bool CanCaptureAudio(bool wake_only) const;
+    bool ReadAudioDataInternal(std::vector<int16_t>& data, int sample_rate, int samples, bool wake_only);
+    bool PushPacketForGeneration(std::unique_ptr<AudioStreamPacket> packet, bool wait,
+                                 uint32_t generation);
+    bool looping_first_output_ = false;
 };
 
 #endif

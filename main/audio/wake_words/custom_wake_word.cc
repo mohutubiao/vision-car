@@ -160,6 +160,11 @@ void CustomWakeWord::OnWakeWordDetected(std::function<void(const std::string& wa
 }
 
 void CustomWakeWord::Start() {
+    std::lock_guard<std::mutex> lock(input_buffer_mutex_);
+    if (running_) {
+        return;
+    }
+    reset_pending_ = true;
     running_ = true;
 }
 
@@ -187,6 +192,14 @@ void CustomWakeWord::FeedSamples(const int16_t* data, size_t samples, bool mono)
     // Check running state inside lock to avoid TOCTOU race with Stop()
     if (!running_) {
         return;
+    }
+
+    // Reset on the processing task so a resumed session cannot reuse partial recognition state.
+    if (reset_pending_) {
+        input_buffer_.clear();
+        multinet_->clean(multinet_model_data_);
+        reset_pending_ = false;
+        ESP_LOGI(TAG, "Recognition reset; microphone samples resumed");
     }
 
     // If input channels is 2, we need to fetch the left channel data
