@@ -4,7 +4,7 @@
 #include <string_view>
 
 namespace robot_release {
-constexpr uint32_t kSequence = 5;
+constexpr uint32_t kSequence = 6;
 constexpr char kIdentity[16] = "s3-robot-v2/ota";
 struct Descriptor { char board[16]; uint32_t sequence; };
 struct Candidate { uint32_t sequence, size; char hash[64]; };

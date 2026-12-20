@@ -808,6 +808,7 @@ struct StreamStats {
 };
 
 static esp_err_t stream_handler(httpd_req_t* req) {
+    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     if (esp_camera_sensor_get() == nullptr)
         return CameraUnavailable(req);
     StreamSession session(req);
@@ -827,7 +828,6 @@ static esp_err_t stream_handler(httpd_req_t* req) {
     }
     session.Activate();
     httpd_resp_set_type(req, "multipart/x-mixed-replace; boundary=camframe");
-    httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
     httpd_resp_set_hdr(req, "Cache-Control", "no-store, max-age=0");
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2
     FrameEncoder encoder;
@@ -983,7 +983,16 @@ static esp_err_t stream_handler(httpd_req_t* req) {
                         int64_t start_us = esp_timer_get_time();
                         esp_err_t sent = ESP_OK;
                         if (index == 0) {
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+                            // Both image_to_jpeg_cb encoders deliver the entire JPEG at index 0.
+                            char hdr[100];
+                            snprintf(hdr, sizeof(hdr),
+                                     "--camframe\r\nContent-Type: image/jpeg\r\nContent-Length: "
+                                     "%u\r\n\r\n",
+                                     static_cast<unsigned>(len));
+#else
                             const char* hdr = "--camframe\r\nContent-Type: image/jpeg\r\n\r\n";
+#endif
                             sent = httpd_resp_send_chunk(c->req, hdr, strlen(hdr));
                         }
                         if (sent == ESP_OK && len > 0) {
@@ -1083,7 +1092,7 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "</style></head><body>"
         "<h3 style='margin:4px 0 8px'>图传遥控</h3>"
         "<div id='tip' style='max-width:480px;font-size:12px;line-height:1.35;color:#fbbf24;min-height:16px;margin-bottom:6px'></div>"
-        "<div class='cam'><img id='v' src=''></div>"
+        "<div class='cam'><img id='v'></div>"
 #if CONFIG_BOARD_TYPE_S3_ROBOT_V2
         "<div class='row'><button id='profileQuality' aria-pressed='false'>画质优先</button>"
         "<button id='profileSpeed' aria-pressed='false'>帧率优先</button></div>"
@@ -1125,26 +1134,50 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
 #endif
         "var camProfile='speed',camFramePeriod=0,camFrameStarted=0,profileRequest=0,profileBusy=false,profileTimer=null;"
         "function clearProfileTimer(){if(profileTimer!==null){clearTimeout(profileTimer);profileTimer=null;}}"
-        "var secureFrames=secureIntercom&&location.protocol==='https:';"
+        "var secureFrames=(cameraProfiles||!driveEnabled)&&location.protocol==='https:';"
         "var ws=null,drag=false,curS=0,curT=0,keepAlive=null,camOn=true,audioEnabled=false;"
         "var actx=null,talkOn=false,micStream=null,micSrc=null,proc=null,mute=null,playAt=0,upFrames=0,micRequest=0;"
-        "function streamUrl(){return secureFrames?'https://'+location.host+'/frame':'http://'+location.hostname+':81/stream';}"
+        "function streamUrl(){return secureFrames?'https://'+location.host+'/frame':'http://'+location.hostname+':81/'+(compatFrames?'frame':'stream');}"
         "var vimg=document.getElementById('v'),imgOk=false,camRetry=null,camWatch=null,camRetryDelay=1000,pageLeaving=false;"
         "function clearCamWatch(){if(camWatch!==null){clearTimeout(camWatch);camWatch=null;}}"
         "function clearCamRetry(){clearCamWatch();if(camRetry!==null){clearTimeout(camRetry);camRetry=null;}}"
-        "function openCamStream(){if(!camOn||pageLeaving)return;clearCamWatch();"
-        "camFrameStarted=Date.now();vimg.src=streamUrl()+'?t='+camFrameStarted;"
-        "if(secureFrames){var timer=setTimeout(function(){if(camWatch!==timer)return;camWatch=null;"
-        "vimg.removeAttribute('src');vimg.onerror();},8000);camWatch=timer;}}"
-        "function leaveCamPage(){pageLeaving=true;++profileRequest;clearProfileTimer();clearCamRetry();vimg.removeAttribute('src');stopTalk();}"
-        "vimg.onerror=function(){clearCamWatch();imgOk=false;if(!camOn||pageLeaving||camRetry!==null)return;"
-        "setTip('画面连接中断，正在重连…');"
-        "var timer=setTimeout(function(){if(camRetry!==timer)return;camRetry=null;openCamStream();},camRetryDelay);"
-        "camRetry=timer;camRetryDelay=Math.min(camRetryDelay*2,5000);};"
-        "vimg.onload=function(){if(!camOn||pageLeaving)return;imgOk=true;clearCamRetry();camRetryDelay=1000;"
-        "if(!talkOn||document.getElementById('tip').textContent==='画面连接中断，正在重连…')setTip('');"
-        "if(secureFrames){var delay=cameraProfiles?Math.max(0,camFramePeriod-(Date.now()-camFrameStarted)):(talkOn?20:0);"
-        "var timer=setTimeout(function(){if(camRetry!==timer)return;camRetry=null;openCamStream();},delay);camRetry=timer;}};"
+        "var camSession=null,camSerial=0,compatFrames=false;"
+        "function releaseCam(){var s=camSession;camSession=null;clearCamWatch();"
+        "if(s&&s.controller)s.controller.abort();vimg.removeAttribute('src');if(s&&s.blob)URL.revokeObjectURL(s.blob);}"
+        "function watchCam(s){clearCamWatch();var timer=setTimeout(function(){"
+        "if(camWatch===timer&&camSession===s)failCam(s,'timeout');},8000);camWatch=timer;}"
+        "function scheduleCam(delay){var timer=setTimeout(function(){if(camRetry!==timer)return;"
+        "camRetry=null;openCamStream();},delay);camRetry=timer;}"
+        "function failCam(s,why){if(camSession!==s)return;releaseCam();imgOk=false;"
+        "if(window.console&&console.warn)console.warn('Camera',s.url,why);"
+        "if(s.controller&&!s.loaded&&!s.httpError)compatFrames=true;"
+        "setTip('画面连接中断，正在重连…');scheduleCam(camRetryDelay);camRetryDelay=Math.min(camRetryDelay*2,5000);}"
+        "function frameLoaded(s){if(camSession!==s)return;s.loaded=true;imgOk=true;clearCamWatch();camRetryDelay=1000;"
+        "if(document.getElementById('tip').textContent==='画面连接中断，正在重连…')setTip('');"
+        "if(secureFrames||compatFrames){camSession=null;scheduleCam(cameraProfiles?Math.max(0,camFramePeriod-(Date.now()-camFrameStarted)):(talkOn?20:0));}"
+        "else if(s.controller){URL.revokeObjectURL(s.blob);s.blob=null;watchCam(s);if(s.latest)showJpeg(s,s.latest);}}"
+        "function showJpeg(s,jpeg){if(s.blob){s.latest=jpeg;return;}s.latest=null;"
+        "s.blob=URL.createObjectURL(new Blob([jpeg],{type:'image/jpeg'}));vimg.src=s.blob;}"
+        "async function readMjpeg(s,url){try{var response=await fetch(url,{signal:s.controller.signal,cache:'no-store'});"
+        "if(camSession!==s)return;if(!response.ok){s.httpError=true;throw Error('HTTP '+response.status);}"
+        "if(!response.body||!response.body.getReader)throw Error('stream unsupported');"
+        "var reader=response.body.getReader(),header='',jpeg=null,used=0;"
+        "while(camSession===s){var chunk=await reader.read();if(camSession!==s)return;if(chunk.done)break;"
+        "var bytes=chunk.value,i=0;while(i<bytes.length){if(!jpeg){header+=String.fromCharCode(bytes[i++]);"
+        "if(header.length>512)throw Error('header');if(!header.endsWith('\\r\\n\\r\\n'))continue;"
+        "var m=/Content-Length: *([0-9]+)\\r\\n/i.exec(header);if(!m||!+m[1]||+m[1]>1048576)throw Error('length');"
+        "jpeg=new Uint8Array(+m[1]);used=0;header='';continue;}"
+        "var n=Math.min(bytes.length-i,jpeg.length-used);jpeg.set(bytes.subarray(i,i+n),used);i+=n;used+=n;"
+        "if(used===jpeg.length){showJpeg(s,jpeg);jpeg=null;}}}}catch(e){failCam(s,e);return;}failCam(s,'EOF');}"
+        "function openCamStream(){if(!camOn||pageLeaving||document.hidden||camSession||camRetry!==null)return;"
+        "var s=camSession={};camFrameStarted=Date.now();var url=s.url=streamUrl()+'?t='+camFrameStarted+'&n='+(++camSerial);"
+        "vimg.onload=function(){frameLoaded(s);};vimg.onerror=function(){failCam(s,'image error');};"
+        "if(secureFrames||cameraProfiles)watchCam(s);"
+        "if(!secureFrames&&!compatFrames&&cameraProfiles&&window.fetch&&window.ReadableStream&&window.AbortController&&window.URL&&URL.createObjectURL){"
+        "s.controller=new AbortController();readMjpeg(s,url);}else vimg.src=url;}"
+        "function suspendCam(){clearCamRetry();releaseCam();imgOk=false;}"
+        "document.addEventListener('visibilitychange',function(){if(document.hidden)suspendCam();else openCamStream();});"
+        "function leaveCamPage(){pageLeaving=true;++profileRequest;clearProfileTimer();suspendCam();stopTalk();}"
         "function profileButtons(busy){['profileSpeed','profileQuality'].forEach(function(id){document.getElementById(id).disabled=busy;});}"
         "function requestCamProfile(profile){if(!cameraProfiles||pageLeaving||profileBusy)return;"
         "var request=++profileRequest;profileBusy=true;profileButtons(true);"
@@ -1186,7 +1219,7 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "if(playAt>now+0.5)playAt=now+0.08;"
         "src.start(playAt);playAt+=outN/rate;}"
         "function setTip(s){var t=document.getElementById('tip');if(t)t.textContent=s||'';}"
-        "if(secureFrames)setTip('点击对讲开启麦克风，再点一次关闭。首次使用请允许麦克风权限。');"
+        "if(secureFrames&&audioEnabled)setTip('点击对讲开启麦克风，再点一次关闭。首次使用请允许麦克风权限。');"
         "function startMic(){"
         // ⚠️ Chrome/Safari 只在**安全上下文**（https 或 localhost）暴露 getUserMedia。
         //   用 http://<内网IP> 打开时 navigator.mediaDevices 直接是 undefined，
@@ -1206,7 +1239,7 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         // ⚠️ 输出必须显式写 0：ScriptProcessor 直连 destination 才会被驱动，
         //   但直接把麦克风送到扬声器会啸叫 —— 写零＝"占着链路但不发声"。
         "var ob=e.outputBuffer.getChannelData(0);for(var k=0;k<ob.length;k++)ob[k]=0;"
-        "if(!talkOn||!ws||ws.readyState!==1||ws.bufferedAmount>6400)return;"
+        "if(request!==micRequest||!talkOn||!ws||ws.readyState!==1||ws.bufferedAmount>6400)return;"
         "var pcm=rsTo16k(e.inputBuffer.getChannelData(0),ac.sampleRate);"
         "var all=new Float32Array(pending.length+pcm.length);all.set(pending,0);all.set(pcm,pending.length);"
         "var off=0;while(all.length-off>=320){var chunk=new Int16Array(320);"
@@ -1236,26 +1269,43 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "if(actx.state==='suspended')actx.resume();"
         "talkOn=true;playAt=0;upFrames=0;setTalkUi();setTip('正在请求麦克风权限…');"
         "ws.send(JSON.stringify({t:'audio_on'}));startMic();}"
-        "function connect(){if(pageLeaving)return;(function(){var p=(location.protocol==='https:'?'wss://':'ws://');"
-        "ws=new WebSocket(p+location.host+'/ws');})();ws.binaryType='arraybuffer';"
-        "ws.onopen=function(){if(pageLeaving)return;if(driveEnabled)ws.send(JSON.stringify({t:'control_enter'}));"
-        "if(talkOn){ws.send(JSON.stringify({t:'audio_on'}));startMic();}};"
-        "ws.onmessage=function(ev){if(typeof ev.data!=='string'){if(talkOn)playPcm(ev.data);return;}"
-        "try{var state=JSON.parse(ev.data);if(driveEnabled&&state.t==='state'&&state.ctrl===false&&talkOn){"
+        "var reconnectTimer=null,reconnectDelay=1000,heartbeat=null,driveStamp=null,joySeq=0;"
+        "function cancelReconnect(){clearTimeout(reconnectTimer);reconnectTimer=null;}"
+        "function scheduleReconnect(){if(pageLeaving||(driveEnabled&&document.hidden)||ws||reconnectTimer!==null)return;"
+        "var id=reconnectTimer=setTimeout(function(){if(reconnectTimer!==id)return;reconnectTimer=null;connect();},reconnectDelay);"
+        "reconnectDelay=Math.min(reconnectDelay*2,10000);}"
+        "function disconnect(sock){if(!sock||sock!==ws)return;ws=null;driveStamp=null;"
+        "clearInterval(heartbeat);heartbeat=null;if(driveEnabled)resetJoy();if(talkOn)stopTalk();"
+        "try{if(driveEnabled&&sock.readyState===1)sock.send(JSON.stringify({t:'stop'}));}catch(e){}"
+        "try{sock.close();}catch(e){}scheduleReconnect();}"
+        "function connect(){if(ws||pageLeaving||(driveEnabled&&document.hidden))return;cancelReconnect();"
+        "var p=location.protocol==='https:'?'wss://':'ws://';"
+        "try{ws=new WebSocket(p+location.host+'/ws');}catch(e){scheduleReconnect();return;}"
+        "var sock=ws,lastReply=Date.now();sock.binaryType='arraybuffer';"
+        "function probe(){if(ws!==sock||pageLeaving||document.hidden)return;"
+        "if(Date.now()-lastReply>=3500){disconnect(sock);return;}"
+        "if(sock.readyState===1&&!sock.bufferedAmount)sock.send(JSON.stringify({t:'ping',drive:1}));}"
+        "sock.onopen=function(){if(ws!==sock||pageLeaving||(driveEnabled&&document.hidden))return;reconnectDelay=1000;"
+        "if(driveEnabled){lastReply=Date.now();probe();sock.send(JSON.stringify({t:'control_enter'}));"
+        "heartbeat=setInterval(probe,500);}};"
+        "sock.onmessage=function(ev){if(ws!==sock||pageLeaving||(driveEnabled&&document.hidden))return;"
+        "if(typeof ev.data!=='string'){if(talkOn)playPcm(ev.data);return;}"
+        "try{var state=JSON.parse(ev.data);if(driveEnabled&&state.t==='pong'&&state.ms===(state.ms>>>0)){"
+        "lastReply=Date.now();driveStamp={ms:state.ms,at:lastReply};return;}"
+        "if(driveEnabled&&state.t==='state'&&state.ctrl===false&&talkOn){"
         "stopTalk();setTip('对讲已结束，请重新打开对讲页面连接。');}}catch(e){}};"
-        "ws.onclose=function(){if(!ws||pageLeaving)return;if(talkOn){talkOn=false;stopMic();setTalkUi();}setTimeout(connect,1000);};}"
+        "sock.onerror=sock.onclose=function(){disconnect(sock);};}"
         "document.getElementById('talk').onclick=toggleTalk;"
         "document.getElementById('exit').onclick=function(){"
-        "leaveCamPage();setTip('正在退出…');"
+        "closeCamPage();setTip('正在退出…');"
         // 顺序很重要：先停车 → 再发 control_exit → 主动关 WS（阻止 onclose 自动重连）
         //   → 延迟跳转。原来直接 location.href='/' 会和服务端退出流程抢时间，
         //   旧连接被重连定时器续命，表现就是"点退出卡死"。
-        "if(driveEnabled&&ws&&ws.readyState===1){try{ws.send(JSON.stringify({t:'stop'}));ws.send(JSON.stringify({t:'control_exit'}));}catch(e){}}"
-        "var w=ws;ws=null;try{if(w)w.close();}catch(e){}"
         "setTimeout(function(){location.href=secureFrames?'http://'+location.hostname+'/':'/';},300);};"
         // 关标签页 / 切后台 / 手机锁屏：来不及点"退出"，但 pagehide 里发的
         // 两个小帧通常还能送出去 → 设备立即停车 + 退出控制模式（屏幕回时钟）。
-        "function closeCamPage(){if(pageLeaving)return;leaveCamPage();"
+        "function closeCamPage(){if(pageLeaving)return;leaveCamPage();cancelReconnect();"
+        "clearInterval(heartbeat);heartbeat=null;driveStamp=null;if(driveEnabled)resetJoy();"
         "if(driveEnabled&&ws&&ws.readyState===1){try{ws.send(JSON.stringify({t:'stop'}));"
         "ws.send(JSON.stringify({t:'control_exit'}));}catch(e){}}"
         "var w=ws;ws=null;try{if(w)w.close();}catch(e){}}"
@@ -1271,10 +1321,15 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         //   这里压到 40ms 一帧（25Hz，和主站的发送频率一致），并保留**尾沿**：
         //   最后一次移动一定补发，不会停在半路。计时器由 keepAlive(200ms) 兜底。
         "var jLastAt=0,jTimer=null,jPendS=0,jPendT=0;"
-        "function joySend(s,t){if(driveEnabled&&ws&&ws.readyState===1)ws.send(JSON.stringify({t:'joy',s:s,th:t}));}"
-        "function sendJoy(s,t){if(!driveEnabled)return;updateBarsFrom(s,t);jPendS=s;jPendT=t;var now=Date.now();"
-        "if(now-jLastAt>=40){jLastAt=now;joySend(s,t);}"
-        "else if(!jTimer){jTimer=setTimeout(function(){jTimer=null;jLastAt=Date.now();joySend(jPendS,jPendT);},40);}}"
+        "function joySend(s,t){if(!driveEnabled||pageLeaving)return;"
+        "if(!ws||ws.readyState!==1){resetJoy();return;}"
+        "var msg={t:'joy',s:s,th:t};if(s||t){"
+        "if(document.hidden||ws.bufferedAmount>0||!driveStamp||Date.now()-driveStamp.at>=1200){stopJoy();return;}"
+        "msg.seq=++joySeq;msg.stamp=driveStamp.ms;}ws.send(JSON.stringify(msg));}"
+        "function sendJoy(s,t){if(!driveEnabled||!drag)return;updateBarsFrom(s,t);jPendS=s;jPendT=t;var now=Date.now();"
+        "if(now-jLastAt>=40){clearTimeout(jTimer);jTimer=null;jLastAt=now;joySend(s,t);}"
+        "else if(!jTimer){var id=jTimer=setTimeout(function(){if(jTimer!==id||!drag)return;"
+        "jTimer=null;jLastAt=Date.now();joySend(jPendS,jPendT);},40-(now-jLastAt));}}"
         "function expoJs(v){var a=Math.min(100,Math.abs(v));var a3=a*a/100*a/100;var e=(a3*40+a*60)/100;return v<0?-e:e;}"
         "function updateBarsFrom(s,t){if(t>-3&&t<3)t=0;if(s>-5&&s<5)s=0;var e=expoJs(s);var vl=t+e,vr=t-e;var m=Math.max(Math.abs(vl),Math.abs(vr));if(m>100){vl=vl*100/m;vr=vr*100/m;}var arr=[Math.round(vl),Math.round(vr)];for(var i=0;i<2;i++){var f=i===0?document.getElementById('fillL'):document.getElementById('fillR');var valEl=i===0?document.getElementById('valL'):document.getElementById('valR');var v=arr[i];var sc=Math.min(100,Math.abs(v))/100;var nf='scaleY('+sc.toFixed(3)+')';if(f._tf!==nf){f._tf=nf;f.style.transform=nf;}var rev=v<0;if(f._rev!==rev){f._rev=rev;f.classList.toggle('rev',rev);}if(valEl._v!==v){valEl._v=v;valEl.textContent=v;}}}"
         "function joyPos(cx,cy){var r=joy.getBoundingClientRect();var dx=cx-(r.left+r.width/2);var dy=cy-(r.top+r.height/2);"
@@ -1283,11 +1338,10 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "knob.style.transform='translate(calc(-50% + '+dx+'px),calc(-50% + '+dy+'px))';"
         "curS=Math.round(dx/max*100);curT=Math.round(-dy/max*100);sendJoy(curS,curT);}"
         "function startKeepAlive(){if(keepAlive)return;"
-        "keepAlive=setInterval(function(){if(drag&&(curS!==0||curT!==0))sendJoy(curS,curT);},200);}"
-        "function stopJoy(){drag=false;curS=0;curT=0;resetKnob();"
-        // 松手必须**立刻**发 0：先清掉挂起的节流尾沿，再把 jLastAt 归零绕过 40ms 闸门
-        "if(jTimer){clearTimeout(jTimer);jTimer=null;}jLastAt=0;sendJoy(0,0);"
-        "if(keepAlive){clearInterval(keepAlive);keepAlive=null;}}"
+        "var id=keepAlive=setInterval(function(){if(keepAlive===id&&drag&&(curS!==0||curT!==0))sendJoy(curS,curT);},200);}"
+        "function resetJoy(){drag=false;curS=curT=jPendS=jPendT=jLastAt=0;resetKnob();updateBarsFrom(0,0);"
+        "clearTimeout(jTimer);jTimer=null;clearInterval(keepAlive);keepAlive=null;}"
+        "function stopJoy(){if(!drag)return;resetJoy();joySend(0,0);}"
         "function evPos(e){var p=e.touches&&e.touches[0]?e.touches[0]:e;joyPos(p.clientX,p.clientY);}"
         "if(driveEnabled){joy.addEventListener('touchstart',function(e){e.preventDefault();drag=true;startKeepAlive();evPos(e);});"
         "joy.addEventListener('touchmove',function(e){e.preventDefault();if(drag)evPos(e);});"
@@ -1295,11 +1349,13 @@ static esp_err_t cam_page_handler(httpd_req_t* req) {
         "joy.addEventListener('mousedown',function(e){drag=true;startKeepAlive();joyPos(e.clientX,e.clientY);});"
         "document.addEventListener('mousemove',function(e){if(drag)joyPos(e.clientX,e.clientY);});"
         "document.addEventListener('mouseup',stopJoy);"
-        "document.addEventListener('visibilitychange',function(){if(document.hidden)stopJoy();});}"
+        "window.addEventListener('blur',stopJoy);"
+        "document.addEventListener('visibilitychange',function(){if(document.hidden){cancelReconnect();disconnect(ws);}"
+        "else if(!ws){reconnectDelay=500;connect();}});}"
         "document.getElementById('camToggle').onclick=function(){toggleCam(!camOn);};"
         "function toggleCam(on){var b=document.getElementById('camToggle');"
-        "camOn=on;imgOk=false;clearCamRetry();camRetryDelay=1000;"
-        "if(on){openCamStream();}else{vimg.removeAttribute('src');setTip('');}"
+        "if(pageLeaving||camOn===on)return;camOn=on;camRetryDelay=1000;"
+        "if(on){openCamStream();}else{suspendCam();setTip('');}"
         "b.textContent=on?'📷 关闭画面':'📷 打开画面';}"
         "document.getElementById('rotate').onclick=function(){"
         "if(ws&&ws.readyState===1)ws.send(JSON.stringify({t:'cam_rotate'}));};"

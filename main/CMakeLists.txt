@@ -355,6 +355,10 @@ idf_component_register(SRCS ${SOURCES}
                     )
 
 if(CONFIG_BOARD_TYPE_S3_ROBOT_V2 AND NOT CMAKE_BUILD_EARLY_EXPANSION)
+    if(V2_LAMP_LOCAL_TEST)
+        set_property(SOURCE boards/s3-robot-v2/s3_robot_v2_board.cc APPEND PROPERTY
+                     COMPILE_DEFINITIONS V2_LAMP_LOCAL_TEST=1)
+    endif()
     # Only WifiStation sees the adapters. Provisioning and other boards keep the IDF APIs.
     idf_component_get_property(wifi_dir 78__esp-wifi-connect COMPONENT_DIR)
     idf_component_get_property(wifi_lib 78__esp-wifi-connect COMPONENT_LIB)

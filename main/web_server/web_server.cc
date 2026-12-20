@@ -31,6 +31,7 @@ static esp_err_t WebSocketNoDelay(httpd_handle_t /*hd*/, int sockfd) {
 static const char *TAG = "WebServer";
 #include <esp_log.h>
 #include <cstring>
+#include <string_view>
 #include <cJSON.h>
 #include <esp_system.h>
 #include <esp_timer.h>
@@ -65,6 +66,8 @@ extern "C" void HandleMotorActionForDance(uint8_t speed_percent) __attribute__((
 // 全局速度上限（网页「🐢 速度」滑条）：NVS 持久化，断电保持；作用于语音 / MCP 动作
 extern "C" void SetGlobalMaxSpeedPct(int pct) __attribute__((weak));
 extern "C" int  GetGlobalMaxSpeedPct() __attribute__((weak));
+extern "C" int GetDecorationSpeedPct() __attribute__((weak));
+extern "C" bool SetDecorationSpeedPct(int pct) __attribute__((weak));
 
 namespace {
 #if CONFIG_BOARD_TYPE_ZHENGCHEN_TOY
@@ -262,6 +265,39 @@ esp_err_t WebServer::api_follow_handler(httpd_req_t* req) {
 //   既不下发给设备、也管不到语音动作；现在设备端也存一份，
 //   MCP / 语音动作下发前会乘这个系数。
 // ──────────────────────────────────────────────────────────────────────
+static esp_err_t DecorationSpeedHandler(httpd_req_t* req) {
+    if (!kHasMotors || !GetDecorationSpeedPct || !SetDecorationSpeedPct)
+        return SendUnsupported(req, "decoration speed");
+    if (req->method == HTTP_POST) {
+        char body[64];
+        if (!req->content_len || req->content_len >= sizeof(body))
+            return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid body length");
+        size_t used = 0;
+        while (used < req->content_len) {
+            int n = httpd_req_recv(req, body + used, req->content_len - used);
+            if (n <= 0) return ESP_FAIL;
+            used += n;
+        }
+        body[used] = '\0';
+        const char* end = nullptr;
+        cJSON* root = cJSON_ParseWithOpts(body, &end, true);
+        const cJSON* item = cJSON_GetObjectItemCaseSensitive(root, "pct");
+        const int pct = cJSON_IsNumber(item) ? item->valueint : -1;
+        const bool valid = end == body + used && cJSON_IsObject(root) &&
+                           cJSON_GetArraySize(root) == 1 && pct >= 30 && pct <= 55 &&
+                           pct % 5 == 0 && item->valuedouble == pct;
+        cJSON_Delete(root);
+        if (!valid) return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "invalid pct");
+        if (!SetDecorationSpeedPct(pct))
+            return httpd_resp_send_err(req, HTTPD_500_INTERNAL_SERVER_ERROR, "save failed");
+    }
+    char buf[32];
+    snprintf(buf, sizeof(buf), "{\"pct\":%d}", GetDecorationSpeedPct());
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_set_hdr(req, "Cache-Control", "no-store");
+    return httpd_resp_sendstr(req, buf);
+}
+
 esp_err_t WebServer::api_max_speed_handler(httpd_req_t *req) {
     if (!kHasMotors || !GetGlobalMaxSpeedPct || !SetGlobalMaxSpeedPct)
         return SendUnsupported(req, "motor speed");
@@ -452,6 +488,8 @@ const char* GetDistanceGuardStatusJson() __attribute__((weak));
 // Optional manual lamp; returned JSON belongs to the caller.
 cJSON* GetBoardLightState() __attribute__((weak));
 bool SetBoardLight(bool on, int red, int green, int blue, int brightness) __attribute__((weak));
+bool SetBoardLightAnimation(bool on, int red, int green, int blue, int brightness,
+                            const char* mode, int speed) __attribute__((weak));
 bool SetBoardLightEffect(bool on, int red, int green, int blue, int brightness,
                          const char* mode) __attribute__((weak));
 }
@@ -482,7 +520,7 @@ bool WebServer::Start(int port) {
 
     httpd_config_t config = HTTPD_DEFAULT_CONFIG();
     config.server_port = port;
-    config.max_uri_handlers = 26;  // Includes the two green-follow method routes.
+    config.max_uri_handlers = 28;  // Includes GET/POST for decoration speed.
     // 增加超时设置以更好地处理频繁请求
     config.recv_wait_timeout = 5;  // 接收超时5秒
     config.send_wait_timeout = 5;  // 发送超时5秒
@@ -604,6 +642,17 @@ bool WebServer::Start(int port) {
         .user_ctx  = this
     };
     httpd_register_uri_handler(server_handle_, &api_max_speed_post_uri);
+
+    if (kHasMotors && GetDecorationSpeedPct && SetDecorationSpeedPct) {
+        httpd_uri_t decoration_uri = {
+            .uri = "/api/decoration_speed",
+            .method = HTTP_GET,
+            .handler = DecorationSpeedHandler,
+        };
+        httpd_register_uri_handler(server_handle_, &decoration_uri);
+        decoration_uri.method = HTTP_POST;
+        httpd_register_uri_handler(server_handle_, &decoration_uri);
+    }
 
     // 屏幕显示模式（控制页「🖥 屏幕」）：GET 读当前值 / POST 写入 NVS
     httpd_uri_t api_chat_mode_get_uri = {
@@ -755,6 +804,7 @@ void WebServer::Stop() {
     {
         WsLifecycleLock lifecycle(ws_lifecycle_mutex_);
         stopping_.store(true);
+        StopWsDrive(drive_generation_);
         control_mode_.store(false);
         control_mode_end_ms_.store(0);
         AudioBridge::SetDownlinkEnabled(false);
@@ -1488,8 +1538,15 @@ const char* WebServer::get_html_page() {
         .light-row input[type="range"] { min-width: 0; }
         .light-row select { min-width: 0; flex: 1; padding: 6px; border-radius: 4px;
             background: #262626; color: #fff; border: 1px solid #a3a3a3; }
-        #lightModeRow[hidden] { display: none; }
-        #lightBrightnessVal { width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
+        #lightPanel [hidden] { display: none; }
+        #lightPanel :focus-visible { outline: 2px solid #8de9ff; outline-offset: 3px; }
+        #lightPanel input { accent-color: #85d9ef; }
+        #lightPanel input[type=range] { width: 0; flex: 1; height: 42px; }
+        #lightPanel select { font-size: 16px; min-height: 40px; }
+        #lightPanel label { min-height: 44px; }
+        #lightOn { width: 22px; height: 22px; margin: 0; }
+        #lightColor { width: 58px; height: 38px; }
+        #lightBrightnessVal, #lightSpeedVal { width: 40px; text-align: right; font-variant-numeric: tabular-nums; }
         #lightStatus { min-height: 20px; font-size: 12px; color: #bdbdbd; overflow-wrap: anywhere; }
     </style>
 </head>
@@ -1535,6 +1592,13 @@ const char* WebServer::get_html_page() {
             <span class="speed-label">🐢 速度</span>
             <input type="range" id="speedSlider" min="30" max="100" value="100" step="5">
             <span class="speed-val" id="speedVal">100%</span>
+        </div>
+        <div class="speed-row" style="flex-wrap:wrap;row-gap:0">
+            <label class="speed-label" for="decorSpeed">装饰动作</label>
+            <input type="range" id="decorSpeed" min="30" max="55" step="5" value="30" disabled
+                   style="min-width:0;padding:17px 0;background-clip:content-box;box-sizing:content-box" aria-describedby="decorStatus">
+            <output class="speed-val" id="decorVal" for="decorSpeed">--</output>
+            <small id="decorStatus" role="status" style="flex-basis:100%;color:#94a3b8">读取中</small>
         </div>
 
         <!-- 屏幕显示模式（NVS 断电保持）：
@@ -1672,20 +1736,26 @@ const char* WebServer::get_html_page() {
                 <label><input type="checkbox" id="lightOn" role="switch"> 彩灯</label>
                 <label style="margin-left:auto;">颜色 <input type="color" id="lightColor" value="#ffffff"></label>
             </div>
-            <div class="light-row">
-                <label for="lightBrightness">亮度</label>
-                <input type="range" id="lightBrightness" min="0" max="100" step="1" value="20">
-                <output id="lightBrightnessVal" for="lightBrightness">20%</output>
-            </div>
             <div id="lightModeRow" class="light-row" hidden>
                 <label for="lightMode">灯效</label>
                 <select id="lightMode" disabled>
                     <option value="steady">常亮</option>
                     <option value="breathe">呼吸</option>
                     <option value="chase">追逐</option>
-                    <option value="rainbow">彩虹</option>
-                    <option value="rhythm">播放律动</option>
+                    <option value="rainbow">彩虹渐变</option>
+                    <option value="candle">烛光</option>
+                    <option value="rhythm">音频律动</option>
                 </select>
+            </div>
+            <div class="light-row">
+                <label for="lightBrightness">亮度</label>
+                <input type="range" id="lightBrightness" min="0" max="100" step="1" value="20">
+                <output id="lightBrightnessVal" for="lightBrightness">20%</output>
+            </div>
+            <div id="lightSpeedRow" class="light-row" hidden>
+                <label for="lightSpeed" id="lightSpeedLabel">速度</label>
+                <input type="range" id="lightSpeed" min="0" max="100" value="50">
+                <output id="lightSpeedVal" for="lightSpeed">50%</output>
             </div>
         </fieldset>
         <div id="lightStatus" role="status" aria-live="polite">连接中...</div>
@@ -1716,6 +1786,7 @@ const char* WebServer::get_html_page() {
     //   车也一直前进（手机锁屏/切 Wi-Fi 就会触发）。
     let actTimer = null;
     let actSock = null;
+    let actionSeq = 0, driveStamp = null, reconnectTimer = null;
     const pressedPointers = new Set();   // 正在按住的按钮 pointerId（去重 + 兜底）
     let speedTouched = false;            // 用户是否已在本页拖过速度滑条
 
@@ -1864,6 +1935,36 @@ const char* WebServer::get_html_page() {
     // ── 调速滑条：30~100% 限制最大油门/转向幅度 ──
     //   默认 100%；用户调到 50% → 摇杆满推只发 50% 给设备
     //   持久化到 localStorage，重启浏览器后保留
+    if (hasMotors) {
+        const slider = document.getElementById('decorSpeed');
+        const value = document.getElementById('decorVal');
+        const status = document.getElementById('decorStatus');
+        async function syncDecoration(pct) {
+            slider.disabled = true;
+            try {
+                const response = await fetch('/api/decoration_speed', pct === undefined ? {cache:'no-store'} : {
+                    method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({pct})
+                });
+                if (!response.ok) throw Error();
+                const saved = (await response.json()).pct;
+                if (!Number.isInteger(saved) || saved < 30 || saved > 55 || saved % 5) throw Error();
+                slider.value = saved;
+                value.textContent = saved + '%';
+                status.textContent = '说话轻摆最低速度 · 受全局限速影响';
+                slider.disabled = false;
+            } catch {
+                value.textContent = '--';
+                status.textContent = '未能确认设置，请刷新重试';
+            }
+        }
+        slider.addEventListener('input', () => { value.textContent = slider.value + '%'; });
+        slider.addEventListener('change', () => {
+            status.textContent = '保存中';
+            syncDecoration(Number(slider.value));
+        });
+        syncDecoration();
+    }
+
     const $speedSlider = document.getElementById('speedSlider');
     const $speedVal = document.getElementById('speedVal');
     let maxSpeedPct = parseInt(localStorage.getItem('maxSpeedPct') || '100', 10);
@@ -2172,18 +2273,23 @@ const char* WebServer::get_html_page() {
         turn_right:    { s: 100, th:    0 },
     };
     window.actionDown = function(name) {
-        if (!sessionActive) return;
+        if (!sessionActive || document.hidden || !ws || ws.readyState !== 1) return;
         if (actTimer) clearInterval(actTimer);
-        // ⚠️ 绑定"按下那一刻"的 socket：重连后 ws 会换成新实例，
-        //   只判断外层 ws 的话重发会跑到新连接上（没人按也一直前进）。
-        actSock = ws;
-        const sock = actSock;
+        const sock = actSock = ws;
+        let last = Date.now();
         const send = () => {
-            if (ws !== sock) { releaseAct(); return; }   // 换过连接 → 立刻放手
-            if (sock && sock.readyState === 1) sock.send(JSON.stringify({t:'act', a:name}));
+            if (actTimer !== timer || actSock !== sock || ws !== sock) return;
+            const now = Date.now();
+            // Never restart an expired action after a suspended tab or a blocked send.
+            if (!sessionActive || document.hidden || sock.readyState !== 1 || sock.bufferedAmount > 0 ||
+                now < last || now - last >= 600) { releaseAct(); return; }
+            last = now;
+            if (!driveStamp || now - driveStamp.at >= 1200) { releaseAct(); return; }
+            sock.send(JSON.stringify({t:'act', a:name, seq:++actionSeq, stamp:driveStamp.ms}));
         };
+        const timer = actTimer = setInterval(send, 300);
         send();
-        actTimer = setInterval(send, 300);
+        if (actTimer !== timer) return;
         // 差速条 + 脸（应用调速限幅，UI 与实际下发值一致）
         const d = actDrive[name];
         if (d) {
@@ -2403,6 +2509,11 @@ const char* WebServer::get_html_page() {
     const $lightModeRow = document.getElementById('lightModeRow');
     const $lightMode = document.getElementById('lightMode');
     const $lightStatus = document.getElementById('lightStatus');
+    const $lightSpeed = document.getElementById('lightSpeed');
+    const $lightSpeedVal = document.getElementById('lightSpeedVal');
+    const $lightSpeedRow = document.getElementById('lightSpeedRow');
+    const $lightSpeedLabel = document.getElementById('lightSpeedLabel');
+    let lightSpeedEditing = false;
     let lightSupported = false;
     let lightColorEditing = false;
     let lightBrightnessEditing = false;
@@ -2411,7 +2522,7 @@ const char* WebServer::get_html_page() {
         if (ws && ws.readyState === 1) ws.send(JSON.stringify({t:'light_get'}));
     }
     function disconnectLight() {
-        lightColorEditing = lightBrightnessEditing = lightModeEditing = false;
+        lightSpeedEditing = lightColorEditing = lightBrightnessEditing = lightModeEditing = false;
         $lightControls.disabled = true;
         $lightStatus.textContent = '未连接';
     }
@@ -2422,7 +2533,7 @@ const char* WebServer::get_html_page() {
         $lightBrightness.max = Number.isInteger(d.max_brightness)
             ? Math.max(0, Math.min(100, d.max_brightness)) : 100;
         $lightPanel.hidden = !lightSupported;
-        $lightControls.disabled = !d.available;
+        $lightControls.disabled = !d.available || !!d.low;
         const modes = Array.isArray(d.modes) ? d.modes : [];
         const effectSupported = Array.from($lightMode.options)
             .some(option => option.value === d.mode && modes.includes(option.value));
@@ -2432,6 +2543,15 @@ const char* WebServer::get_html_page() {
             option.hidden = option.disabled = !modes.includes(option.value);
         }
         if (effectSupported && !lightModeEditing) $lightMode.value = d.mode;
+        const adjustable = effectSupported && Number.isInteger(d.speed);
+        $lightSpeedRow.hidden = !adjustable || d.mode === 'steady';
+        $lightSpeed.disabled = $lightSpeedRow.hidden;
+        $lightSpeedLabel.textContent = d.mode === 'rhythm' ? '回落速度' : '速度';
+        $lightColor.disabled = adjustable && d.mode === 'rainbow';
+        if (adjustable && !lightSpeedEditing) {
+            $lightSpeed.value = d.speed;
+            $lightSpeedVal.textContent = d.speed + '%';
+        }
         if (!lightSupported) return;
         $lightOn.checked = !!d.on;
         if (!lightColorEditing) {
@@ -2443,7 +2563,9 @@ const char* WebServer::get_html_page() {
             $lightBrightnessVal.textContent = d.brightness + '%';
         }
         $lightStatus.textContent = msg.error || d.error ||
-            (d.pending ? '正在更新...' : (d.on ? '已开启' : '已关闭'));
+            (d.low ? '电量低，已关灯' : d.pending ? '正在更新...' :
+             d.asleep ? '休眠已关灯，可重新开启' : !d.on ? '已关闭' :
+             adjustable && d.mode === 'rhythm' ? '跟随音乐和对话，静音时熄灭' : '已开启');
     }
     function sendLight(changes) {
         if (!ws || ws.readyState !== 1 || $lightControls.disabled) return;
@@ -2468,6 +2590,15 @@ const char* WebServer::get_html_page() {
         lightBrightnessEditing = false;
     });
     $lightBrightness.addEventListener('blur', () => { lightBrightnessEditing = false; });
+    $lightSpeed.addEventListener('input', () => {
+        lightSpeedEditing = true;
+        $lightSpeedVal.textContent = $lightSpeed.value + '%';
+    });
+    $lightSpeed.addEventListener('change', () => {
+        if (!$lightSpeed.disabled) sendLight({speed:Number($lightSpeed.value)});
+        lightSpeedEditing = false;
+    });
+    $lightSpeed.addEventListener('blur', () => { lightSpeedEditing = false; });
     $lightMode.addEventListener('focus', () => { lightModeEditing = true; });
     $lightMode.addEventListener('change', () => {
         if (!$lightMode.disabled) sendLight({mode:$lightMode.value});
@@ -2482,16 +2613,30 @@ const char* WebServer::get_html_page() {
     function connect() {
         const proto = location.protocol === 'https:' ? 'wss' : 'ws';
         const url = proto + '://' + location.host + '/ws';
+        if (ws || document.hidden) return;
         setUiState('connecting');
         try { ws = new WebSocket(url); } catch (e) { scheduleReconnect(); return; }
+        const sock = ws;
+        driveStamp = null;
+        let lastReply = Date.now();
+        function probe() {
+            if (ws !== sock || document.hidden || sock.readyState !== 1) return;
+            if (Date.now() - lastReply >= 3500) { disconnect(); return; }
+            if (!sock.bufferedAmount) sock.send('{"t":"ping","drive":1}');
+        }
+        let heartbeat;
         ws.onopen = () => {
+            if (ws !== sock || document.hidden) return;
             reconnectDelay = 1000;
-            releaseAll();   // 新连接从"什么都没按"开始（含发一条 joy 0 保底）
+            lastReply = Date.now();
+            if (hasMotors) { heartbeat = setInterval(probe, 500); probe(); }
             setUiState('idle');
             requestLight();
         };
         ws.onmessage = (ev) => {
+            if (ws !== sock || document.hidden) return;
             let msg; try { msg = JSON.parse(ev.data); } catch (e) { return; }
+            if (msg.t === 'pong') { lastReply = Date.now(); driveStamp = {ms:msg.ms, at:lastReply}; return; }
             if (msg.t === 'light') { paintLight(msg); return; }
             if (msg.t === 'state') {
                 setUiState(msg.s);                      // s = idle/listening/speaking
@@ -2561,11 +2706,24 @@ const char* WebServer::get_html_page() {
         };
         // ⚠️ releaseAll() 必须在断开时先执行：否则"按住动作按钮"的 300ms
         //   定时器会跨 socket 存活，重连后没人按着车也一直前进。
-        ws.onclose = () => { disconnectLight(); releaseAll(); setUiState('error'); sessionActive = false; controlMode = false; applyViewMode(); tickSessionTimer(); scheduleReconnect(); };
-        ws.onerror = () => { /* onclose 紧随其后 */ };
+        function disconnect() {
+            if (ws !== sock) return;
+            clearInterval(heartbeat);
+            disconnectLight();
+            releaseAll();
+            ws = null;
+            sessionActive = controlMode = false;
+            try { sock.close(); } catch (e) {}
+            setUiState('error');
+            applyViewMode();
+            tickSessionTimer();
+            scheduleReconnect();
+        }
+        ws.onclose = ws.onerror = disconnect;
     }
     function scheduleReconnect() {
-        setTimeout(connect, reconnectDelay);
+        if (document.hidden || reconnectTimer !== null) return;
+        reconnectTimer = setTimeout(() => { reconnectTimer = null; connect(); }, reconnectDelay);
         reconnectDelay = Math.min(reconnectDelay * 2, 10000);
     }
 
@@ -2578,14 +2736,9 @@ const char* WebServer::get_html_page() {
     document.addEventListener('visibilitychange', () => {
         if (document.hidden) {
             // 先停车 + 清所有定时器（后台绝不再发任何报文），再断开
-            disconnectLight();
-            releaseAll();
-            if (ws) {
-                ws.onclose = null;          // 防止触发 scheduleReconnect 重连风暴
-                ws.onerror = null;
-                try { ws.close(); } catch (e) {}
-                ws = null;
-            }
+            clearTimeout(reconnectTimer);
+            reconnectTimer = null;
+            if (ws) ws.onclose();
         } else if (!ws) {
             reconnectDelay = 500;           // 回前台：快速重连，不走指数退避
             connect();
@@ -3410,12 +3563,16 @@ int64_t WebServer::GetSessionEndMs() const {
 void WebServer::control_mode_timer_task(void* arg) {
     WebServer* srv = static_cast<WebServer*>(arg);
     // One monitor survives control-mode exit/re-entry; only server Stop cancels it.
+    const TickType_t interval = pdMS_TO_TICKS(1000);
+    TickType_t last_check = xTaskGetTickCount();
     for (;;) {
         {
             std::lock_guard<std::mutex> lock(srv->control_mode_timer_mutex_);
             if (srv->control_mode_timer_stop_requested_) break;
         }
-        vTaskDelay(pdMS_TO_TICKS(1000));
+        // Session teardown wakes cleanup promptly, without doing motor I/O in free_ctx.
+        const TickType_t elapsed = xTaskGetTickCount() - last_check;
+        ulTaskNotifyTake(pdTRUE, elapsed < interval ? interval - elapsed : 0);
         {
             std::lock_guard<std::mutex> lock(srv->control_mode_timer_mutex_);
             if (srv->control_mode_timer_stop_requested_) break;
@@ -3435,7 +3592,10 @@ void WebServer::control_mode_timer_task(void* arg) {
         // even when control mode is off and no state broadcasts are being produced.
         if (!stopping && !srv->stopping_)
             srv->RemoveFailedWsClients();
-        if (!stopping && !srv->stopping_ && srv->control_mode_) {
+        const TickType_t now = xTaskGetTickCount();
+        const bool check_due = now - last_check >= interval;
+        if (check_due) last_check = now;
+        if (!stopping && !srv->stopping_ && srv->control_mode_ && check_due) {
             // A busy client-list mutex is not evidence that all clients left.
             bool no_client = false;
             if (srv->ws_clients_mutex_ &&
@@ -3482,6 +3642,7 @@ void WebServer::CancelControlModeTimer() {
             control_mode_timer_handle_ == xTaskGetCurrentTaskHandle()) {
             return;
         }
+        xTaskNotifyGive(control_mode_timer_handle_);
         ++control_mode_timer_joiners_;
     }
     for (;;) {
@@ -3713,7 +3874,7 @@ void WebServer::FreeWsSessionContext(void* ctx) {
     auto* context = static_cast<WsSessionContext*>(ctx);
     WebServer* server = context->server;
     // HTTPD can destroy a session while a producer owns lifecycle and waits for
-    // queue_work. Only take the client-list mutex here; never run lifecycle/I/O.
+    // queue_work. Mark the client and wake the monitor; never run lifecycle/I/O.
     xSemaphoreTake(server->ws_clients_mutex_, portMAX_DELAY);
     for (auto& client : server->ws_clients_) {
         if (client.fd == context->client.fd && client.owner == context->client.owner &&
@@ -3723,6 +3884,11 @@ void WebServer::FreeWsSessionContext(void* ctx) {
         }
     }
     xSemaphoreGive(server->ws_clients_mutex_);
+    {
+        std::lock_guard<std::mutex> lock(server->control_mode_timer_mutex_);
+        if (server->control_mode_timer_handle_)
+            xTaskNotifyGive(server->control_mode_timer_handle_);
+    }
     delete context;
 }
 
@@ -3743,6 +3909,66 @@ void WebServer::RemoveFailedWsClients() {
         if (!found || stopping_.load())
             return;
         RemoveWsClient(failed);
+    }
+}
+
+// The browser sends compact unsigned decimal fields. Reject overflow, fractions and duplicates.
+static bool ReadDriveUint(const char* command, const char* key, uint32_t& value) {
+    const char* field = strstr(command, key);
+    if (!field) return false;
+    const char* p = field + strlen(key);
+    if (*p < '0' || *p > '9' || strstr(p, key)) return false;
+    value = 0;
+    do {
+        const unsigned digit = *p++ - '0';
+        if (value > (UINT32_MAX - digit) / 10) return false;
+        value = value * 10 + digit;
+    } while (*p >= '0' && *p <= '9');
+    return *p == ',' || *p == '}';
+}
+
+// Caller holds lifecycle through dispatch: removal cannot race a checked command.
+bool WebServer::AcceptWsDrive(httpd_req_t* req, bool moving, const char* command) {
+    auto* ctx = static_cast<WsSessionContext*>(req->sess_ctx);
+    if (!ctx || stopping_ || !kHasMotors || (!IsSessionActive() && !IsControlMode())) return false;
+    bool live = false;
+    xSemaphoreTake(ws_clients_mutex_, portMAX_DELAY);
+    for (const auto& c : ws_clients_) {
+        if (c.generation == ctx->client.generation && !c.send_failed) {
+            live = true;
+            break;
+        }
+    }
+    xSemaphoreGive(ws_clients_mutex_);
+    if (!live) return false;
+    // Both legacy fields must be absent. Never reinterpret a malformed pair as legacy.
+    const bool has_metadata = strstr(command, "\"seq\"") || strstr(command, "\"stamp\"");
+    if (has_metadata) {
+        ctx->stamped_drive = true;
+        uint32_t seq = 0, stamp = 0;
+        const uint32_t now = esp_timer_get_time() / 1000;
+        const bool valid = ReadDriveUint(command, "\"seq\":", seq) &&
+                           ReadDriveUint(command, "\"stamp\":", stamp) &&
+                           seq > ctx->last_action_seq && now - stamp < 1200 &&
+                           (!ctx->last_action_seq || now - stamp <= now - ctx->last_action_stamp);
+        if (valid) {
+            ctx->last_action_seq = seq;
+            ctx->last_action_stamp = stamp;
+        } else if (moving) {
+            return false;
+        }
+    } else if (moving && ctx->stamped_drive) {
+        return false;
+    }
+    drive_generation_ = moving ? ctx->client.generation : 0;
+    return true;
+}
+
+void WebServer::StopWsDrive(uint64_t generation) {
+    if (generation && drive_generation_ == generation) {
+        drive_generation_ = 0;
+        InvokeSteer(0, 0);
+        InvokeMotorControl(0, 0);
     }
 }
 
@@ -3804,6 +4030,7 @@ void WebServer::RemoveWsClient(const WsClient& client) {
     }
     if (!removed)
         return;
+    StopWsDrive(client.generation);
 
     // 走掉的是最后一个音频订阅者 → 关掉下行链路（AudioService 侧立即零开销）
     if (was_audio && !any_audio_left) {
@@ -3818,9 +4045,7 @@ void WebServer::RemoveWsClient(const WsClient& client) {
     // ⚠️ 安全兜底（锁外执行）：最后一个网页客户端掉线 → 立即停车。
     //    ─── 为什么必须有 ────────────────────────────────────────
     //    手机锁屏 / 关标签页 / 切后台 / WiFi 断开时，前端来不及发出
-    //    "松手停车"({t:'joy',s:0,th:0})；而 joy 走的是 2 参 Drive()，
-    //    **本身不带自动停止**（只有 /api/control 路径有 watchdog）→
-    //    车会照着最后一条非零指令一直全速跑下去，直到撞墙或电池耗尽。
+    //    松手停车指令；主动停车，不依赖 V2 板级 1200ms 看门狗。
     if (last_one_gone) {
         InvokeSteer(0, 0);
         InvokeMotorControl(0, 0);
@@ -4291,7 +4516,10 @@ esp_err_t WebServer::ws_handler(httpd_req_t* req) {
             const cJSON* mode = cJSON_GetObjectItemCaseSensitive(command, "mode");
             int values[] = {-1, -1, -1, -1};
             const char* names[] = {"red", "green", "blue", "brightness"};
-            bool valid = cJSON_IsBool(on);
+            const cJSON* speed = cJSON_GetObjectItemCaseSensitive(command, "speed");
+            bool valid = cJSON_IsBool(on) && (!speed || (SetBoardLightAnimation &&
+                cJSON_IsNumber(speed) && speed->valuedouble == speed->valueint &&
+                speed->valueint >= 0 && speed->valueint <= 100));
             for (int i = 0; i < 4; ++i) {
                 const cJSON* value = cJSON_GetObjectItemCaseSensitive(command, names[i]);
                 if (!value)
@@ -4310,10 +4538,17 @@ esp_err_t WebServer::ws_handler(httpd_req_t* req) {
                      strcmp(mode->valuestring, "breathe") == 0 ||
                      strcmp(mode->valuestring, "chase") == 0 ||
                      strcmp(mode->valuestring, "rainbow") == 0 ||
+                     strcmp(mode->valuestring, "candle") == 0 ||
                      strcmp(mode->valuestring, "rhythm") == 0);
             }
             if (!valid) {
-                error = "开关须为布尔值，RGB 须为 0~255 整数，亮度须为 0~100 整数，灯效须为 steady/breathe/chase/rainbow/rhythm";
+                error = "开关须为布尔值，RGB 须为 0~255 整数，亮度和速度须为 0~100 整数，请选择有效灯效";
+            } else if (SetBoardLightAnimation) {
+                if (!SetBoardLightAnimation(cJSON_IsTrue(on), values[0], values[1], values[2],
+                                            values[3], mode ? mode->valuestring : nullptr,
+                                            speed ? speed->valueint : -1)) {
+                    error = "彩灯不可用或提交失败";
+                }
             } else if (mode ? (!SetBoardLightEffect ||
                        !SetBoardLightEffect(cJSON_IsTrue(on), values[0], values[1],
                                             values[2], values[3], mode->valuestring))
@@ -4390,6 +4625,22 @@ esp_err_t WebServer::ws_handler(httpd_req_t* req) {
     }
 
     if (is_ping) {
+        if (kHasMotors && strstr(p, "\"drive\":1")) {
+            // A drive probe opts this socket into stamped commands, without renewing motion.
+            if (auto* ctx = static_cast<WsSessionContext*>(req->sess_ctx)) ctx->stamped_drive = true;
+            char pong[48];
+            snprintf(pong, sizeof(pong), "{\"t\":\"pong\",\"ms\":%u}",
+                     (unsigned)(esp_timer_get_time() / 1000));
+            httpd_ws_frame_t frame = {};
+            frame.type = HTTPD_WS_TYPE_TEXT;
+            frame.payload = reinterpret_cast<uint8_t*>(pong);
+            frame.len = strlen(pong);
+            if (server->ws_send_mutex_) xSemaphoreTake(server->ws_send_mutex_, portMAX_DELAY);
+            err = httpd_ws_send_frame(req, &frame);
+            if (server->ws_send_mutex_) xSemaphoreGive(server->ws_send_mutex_);
+            free(buf);
+            return err;
+        }
         if (server->IsWsClientAudio(httpd_req_to_sockfd(req))) server->TouchControlMode();
     } else if (is_audio_on) {
         if constexpr (!AudioBridge::kCameraAudioEnabled) {
@@ -4449,6 +4700,9 @@ esp_err_t WebServer::ws_handler(httpd_req_t* req) {
     } else if (is_ctrl_enter) {
         server->SetWsClientControl(httpd_req_to_sockfd(req), true);
     } else if (is_ctrl_exit) {
+        WsLifecycleLock lifecycle(server->ws_lifecycle_mutex_);
+        if (auto* ctx = static_cast<WsSessionContext*>(req->sess_ctx))
+            server->StopWsDrive(ctx->client.generation);
         server->SetWsClientAudio(httpd_req_to_sockfd(req), false);
         server->SetWsClientControl(httpd_req_to_sockfd(req), false);
     } else if (strstr(p, "\"t\":\"set_motor_calib\"")) {
@@ -4493,31 +4747,34 @@ esp_err_t WebServer::ws_handler(httpd_req_t* req) {
             server->SendToAllWsClients(out, strlen(out));
         }
     } else if (strstr(p, "\"t\":\"stop\"")) {
-        // 控制模式期间收到任何非 ping 消息都续期 idle 超时
+        WsLifecycleLock lifecycle(server->ws_lifecycle_mutex_);
+        if (!server->AcceptWsDrive(req, false, p)) { free(buf); return ESP_OK; }
         if (server->IsControlMode()) server->TouchControlMode();
         server->InvokeSteer(0, 0);
         server->InvokeMotorControl(0, 0);
     } else if (strstr(p, "\"t\":\"act\"")) {
-        if (server->IsControlMode()) server->TouchControlMode();
-        // 提取 a 字段值（简单找 ":\"...\""）
-        char* ap = strstr(p, "\"a\":\"");
-        if (ap) {
-            ap += 5;
-            char* end = strchr(ap, '\"');
-            if (end) {
-                *end = '\0';
-                // 直接调底层 handler 路径：构造伪请求走 motor_action
-                // 这里不复用 InvokeSteer/InvokeMotorControl 也不走 Application 的 4 象限路径
-                // （那条路径会应用 swap_lr/invert 配置，方向会和摇杆/语音命令不一致）。
-                // 直接走 motor_controller 的 Execute（用 MOTOR 枚举）——和 MCP 工具同一个路径，
-                // 只受 motor 自己的 invert flag 影响，方向永远符合代码里的字面意义。
-                ESP_LOGI(TAG, "WS act: %s", ap);
-                if      (strcmp(ap, "move_forward")  == 0 && HandleMotorExecuteByEnum) { HandleMotorExecuteByEnum(1, 100, 800); server->AutoEmotionForDrive(0, 100); }
-                else if (strcmp(ap, "move_backward") == 0 && HandleMotorExecuteByEnum) { HandleMotorExecuteByEnum(2, 100, 800); server->AutoEmotionForDrive(0, -100); }
-                else if (strcmp(ap, "turn_left")     == 0 && HandleMotorExecuteByEnum) { HandleMotorExecuteByEnum(3, 100, 600); server->AutoEmotionForDrive(-100, 0); }
-                else if (strcmp(ap, "turn_right")    == 0 && HandleMotorExecuteByEnum) { HandleMotorExecuteByEnum(4, 100, 600); server->AutoEmotionForDrive(100, 0); }
-                *end = '\"';
-            }
+        WsLifecycleLock lifecycle(server->ws_lifecycle_mutex_);
+        const char* ap = strstr(p, "\"a\":\"");
+        if (!ap || !HandleMotorExecuteByEnum) { free(buf); return ESP_OK; }
+        ap += 5;
+        const char* end = strchr(ap, '"');
+        if (!end) { free(buf); return ESP_OK; }
+        const std::string_view name(ap, end - ap);
+        struct Action { const char* name; int id, duration, steer, throttle; };
+        static constexpr Action actions[] = {
+            {"move_forward",  1, 800,    0,  100},
+            {"move_backward", 2, 800,    0, -100},
+            {"turn_left",     3, 600, -100,    0},
+            {"turn_right",    4, 600,  100,    0},
+        };
+        // An unknown action must not take ownership of another client's running motors.
+        for (const auto& action : actions) {
+            if (name != action.name) continue;
+            if (!server->AcceptWsDrive(req, true, p)) break;
+            if (server->IsControlMode()) server->TouchControlMode();
+            HandleMotorExecuteByEnum(action.id, 100, action.duration);
+            server->AutoEmotionForDrive(action.steer, action.throttle);
+            break;
         }
     } else if (strstr(p, "\"t\":\"servo\"")) {
         // {t:"servo", p:pan, ti:tilt} ← 右摇杆：转头 / 抬头
@@ -4537,6 +4794,8 @@ esp_err_t WebServer::ws_handler(httpd_req_t* req) {
         if (sp) steer = atoi(sp + 4);
         char* tp = strstr(p, "\"th\":");
         if (tp) throttle = atoi(tp + 5);
+        WsLifecycleLock lifecycle(server->ws_lifecycle_mutex_);
+        if (!server->AcceptWsDrive(req, steer || throttle, p)) { free(buf); return ESP_OK; }
         if (server->IsControlMode()) server->TouchControlMode();
         // 不打日志：25Hz 逐条 log 的串口开销会引入抖动延迟
         server->InvokeSteer(steer, throttle);

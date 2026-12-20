@@ -73,6 +73,39 @@ function harness({ toy = false } = {}) {
         lightFrames: () => sockets.flatMap(s => s.sent).filter(m => m.t.startsWith('light_')) };
 }
 
+test('drive repeats stop on release, backlog and stale socket callbacks', () => {
+    const h = harness();
+    const ready = sock => {
+        sock.open();
+        assert.ok(sock.sent.some(m => m.t === 'ping' && m.drive));
+        sock.onmessage({ data: JSON.stringify({ t:'pong', ms:1234 }) });
+        sock.onmessage({ data: JSON.stringify({ t:'state', s:'idle', ctrl:true }) });
+    };
+    ready(h.socket);
+    h.window.actionDown('move_forward');
+    const repeat = h.intervals.find(t => t.delay === 300).callback;
+    repeat();
+    const actions = sock => sock.sent.filter(m => m.t === 'act');
+    assert.deepEqual(actions(h.socket).map(m => [m.seq, m.stamp]), [[1,1234],[2,1234]]);
+    h.window.actionUp();
+    repeat();
+    assert.equal(actions(h.socket).length, 2);
+    h.window.actionDown('turn_left');
+    const turn = h.intervals.at(-1).callback;
+    h.socket.bufferedAmount = 50;
+    turn();
+    assert.deepEqual(h.socket.sent.at(-1), {t:'joy', s:0, th:0});
+    h.socket.close();
+    h.timeouts.find(t => t.delay === 1000).callback();
+    const next = h.sockets[1];
+    ready(next);
+    h.window.actionDown('turn_right');
+    const again = h.intervals.at(-1).callback;
+    h.socket.onclose();
+    repeat(); turn(); again();
+    assert.deepEqual(actions(next).map(m => m.a), ['turn_right','turn_right']);
+});
+
 const initial = { available: true, on: false, red: 255, green: 255, blue: 255,
     brightness: 20, pending: false, error: '' };
 
@@ -255,7 +288,7 @@ test('effect dropdown requires advertised mode capability and keeps V2 controls 
     h.socket.receive(effectState);
     assert.equal(h.el('lightModeRow').hidden, false);
     assert.equal(h.el('lightMode').disabled, false);
-    assert.deepEqual(h.el('lightMode').options.map(o => o.value), effectModes);
+    assert.deepEqual(h.el('lightMode').options.filter(o => !o.hidden).map(o => o.value), effectModes);
     h.socket.receive({ ...effectState, modes: ['steady', 'rhythm'] });
     assert.deepEqual(h.el('lightMode').options.filter(o => !o.disabled).map(o => o.value),
         ['steady', 'rhythm']);
@@ -319,7 +352,7 @@ test('server source contract validates exact effect enums before one atomic sett
     const validation = handler.slice(handler.indexOf('if (mode) {'), handler.indexOf('if (!valid)'));
     assert.match(validation, /valid = valid && cJSON_IsString\(mode\) &&/);
     assert.deepEqual(Array.from(validation.matchAll(/strcmp\(mode->valuestring, "([^"]+)"\) == 0/g),
-        match => match[1]), effectModes);
+        match => match[1]), ['steady', 'breathe', 'chase', 'rainbow', 'candle', 'rhythm']);
     // Wrong types, null, empty/unknown/case-changed strings fail validation before either hook.
     assert.ok(handler.indexOf('if (!valid)') < handler.indexOf('SetBoardLightEffect'));
     assert.match(handler, /else if \(mode \? \(!SetBoardLightEffect \|\|\s*!SetBoardLightEffect\(cJSON_IsTrue\(on\), values\[0\], values\[1\],\s*values\[2\], values\[3\], mode->valuestring\)\)\s*: \(!SetBoardLight \|\| !SetBoardLight\(/);
@@ -348,4 +381,30 @@ test('gzip served to browsers matches the edited raw page', () => {
     const array = header.match(/kIndexHtmlGz\[\]\s*=\s*\{([^}]+)\}/)[1];
     const bytes = Buffer.from(Array.from(array.matchAll(/0x([\da-f]{2})/gi), m => parseInt(m[1], 16)));
     assert.equal(zlib.gunzipSync(bytes).toString('utf8'), html);
+});
+
+test('V2 speed, candle, color and low power use only lamp commands', () => {
+    const h = connected();
+    const state = { ...initial, on:true, mode:'candle', speed:43,
+        modes:['steady','breathe','rainbow','candle','rhythm'] };
+    const before = h.socket.sent.length;
+    h.socket.receive(state);
+    assert.equal(h.el('lightSpeedRow').hidden, false);
+    assert.equal(h.el('lightSpeedVal').textContent, '43%');
+    h.el('lightSpeed').value = '0';
+    h.el('lightSpeed').dispatch('input');
+    h.socket.receive(state);
+    assert.equal(h.el('lightSpeedVal').textContent, '0%');
+    h.el('lightSpeed').dispatch('change');
+    h.socket.receive({...state, mode:'rainbow'});
+    assert.equal(h.el('lightColor').disabled, true);
+    h.el('lightMode').value = 'candle';
+    h.el('lightMode').dispatch('change');
+    h.socket.receive({...state, mode:'steady'});
+    assert.equal(h.el('lightSpeedRow').hidden, true);
+    h.socket.receive({...state, low:true, on:false});
+    assert.equal(h.el('lightControls').disabled, true);
+    h.el('lightOn').dispatch('change');
+    assert.deepEqual(h.socket.sent.slice(before), [
+        {t:'light_set', on:true, speed:0}, {t:'light_set', on:true, mode:'candle'}]);
 });

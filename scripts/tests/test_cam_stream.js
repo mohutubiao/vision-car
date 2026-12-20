@@ -129,7 +129,7 @@ function eventTarget() {
     };
 }
 
-function createHarness({ secure = false, board = 'CONFIG_BOARD_TYPE_S3_ROBOT_V2' } = {}) {
+function createHarness({ secure = false, board = 'CONFIG_BOARD_TYPE_S3_ROBOT_V2', streaming = false } = {}) {
     const html = extractPage(fs.readFileSync(sourcePath, 'utf8'), board);
     const script = html.match(/<script\b[^>]*>([\s\S]*?)<\/script\s*>/i);
     assert.ok(script, 'Expected an inline camera-page script');
@@ -142,7 +142,7 @@ function createHarness({ secure = false, board = 'CONFIG_BOARD_TYPE_S3_ROBOT_V2'
     function fetch(url, options) {
         return new Promise((resolve, reject) => {
             fetches.push({
-                url: String(url), options, reject,
+                url: String(url), options, reject, resolve,
                 respond(body, { ok = true, status = ok ? 200 : 400 } = {}) {
                     resolve({ ok, status, json: async () => body });
                 },
@@ -213,6 +213,7 @@ function createHarness({ secure = false, board = 'CONFIG_BOARD_TYPE_S3_ROBOT_V2'
         setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout,
         setInterval: clock.setInterval, clearInterval: clock.clearInterval,
     };
+    if (streaming) Object.assign(sandbox, { AbortController, ReadableStream, Blob, URL });
     Object.assign(window, sandbox);
     const context = vm.createContext(sandbox);
     pageScript.runInContext(context, { timeout: 1000 });
@@ -260,6 +261,111 @@ async function readProfile(harness, profile = 'speed') {
     assertProfileSelected(harness, profile);
 }
 
+function startStream(h) {
+    const request = h.fetches.at(-1);
+    assert.match(request.url, /^http:\/\/robot\.test:81\/stream\?/);
+    let controller;
+    const body = new ReadableStream({ start(c) { controller = c; } });
+    request.resolve({ ok: true, body });
+    return controller;
+}
+
+const part = value => Buffer.from(`--camframe\r\nContent-Type: image/jpeg\r\nContent-Length: ${value.length}\r\n\r\n${value}\r\n`);
+
+test('HTTP split frames and slow decode retain only the latest waiting frame', async () => {
+    const h = createHarness({ streaming: true });
+    const stream = startStream(h);
+    for (const byte of part('one')) stream.enqueue(Uint8Array.of(byte));
+    stream.enqueue(Buffer.concat([part('two'), part('three')]));
+    await settleAsync();
+    const { resolveObjectURL } = require('node:buffer');
+    assert.equal(h.requests.length, 1);
+    assert.equal(await resolveObjectURL(h.requests[0]).text(), 'one');
+    h.image.onload();
+    assert.equal(resolveObjectURL(h.requests[0]), undefined);
+    assert.equal(await resolveObjectURL(h.requests[1]).text(), 'three');
+    h.image.onload();
+    assert.equal(h.requests.length, 2);
+    stream.close();
+    await settleAsync();
+    assert.equal(h.fetches[1].options.signal.aborted, true);
+    onlyRetry(h, 1000);
+});
+
+test('HTTP unavailable stream reader releases fetch before serial JPEG fallback', async () => {
+    const h = createHarness({ streaming: true });
+    h.fetches[1].resolve({ ok: true, body: {} });
+    await settleAsync();
+    assert.equal(h.fetches[1].options.signal.aborted, true);
+    assert.equal(h.requests.length, 0);
+    h.clock.advance(1000);
+    assert.ok(h.requests[0].startsWith('http://robot.test:81/frame?'));
+    h.clock.advance(500);
+    assert.equal(h.requests.length, 1);
+    h.image.onload();
+    h.clock.advance(1);
+    assert.equal(h.requests.length, 2);
+    assert.equal(h.elements.get('tip').textContent, '');
+    h.context.leaveCamPage();
+    h.clock.advance(10000);
+    assert.equal(h.requests.length, 2);
+});
+
+test('HTTP mid-frame stall aborts one connection and ignores late data after retry', async () => {
+    const h = createHarness({ streaming: true });
+    const stream = startStream(h);
+    stream.enqueue(part('first'));
+    await settleAsync();
+    h.clock.advance(5000);
+    h.image.onload();
+    const oldError = h.image.onerror;
+    stream.enqueue(part('slow').subarray(0, -3));
+    await settleAsync();
+    h.clock.advance(7999);
+    assert.equal(h.fetches[1].options.signal.aborted, false);
+    h.clock.advance(1);
+    assert.equal(h.fetches[1].options.signal.aborted, true);
+    assertStreamRemoved(h);
+    h.clock.advance(1000);
+    assert.equal(h.fetches.length, 3);
+    const fresh = startStream(h);
+    stream.enqueue(Buffer.from('w\r\n'));
+    oldError();
+    await settleAsync();
+    assert.equal(h.requests.length, 1);
+    fresh.enqueue(part('new'));
+    await settleAsync();
+    h.image.onload();
+    assert.equal(h.elements.get('tip').textContent, '');
+    assert.equal(h.fetches[2].options.signal.aborted, false);
+    h.context.leaveCamPage();
+    assert.equal(h.fetches[2].options.signal.aborted, true);
+});
+
+test('HTTP repeated opens, visibility changes and late responses cannot duplicate streams', async () => {
+    const h = createHarness({ streaming: true });
+    const doc = h.context.document;
+    for (const hidden of [false, true, true, false, false]) {
+        doc.hidden = hidden;
+        doc.dispatch('visibilitychange');
+        h.context.toggleCam(true);
+        h.context.openCamStream();
+    }
+    assert.equal(h.fetches.length, 3, 'One profile read and two stream sessions');
+    assert.equal(h.fetches[1].options.signal.aborted, true);
+    h.fetches[1].reject(new Error('old session'));
+    await settleAsync();
+    assert.equal(h.fetches[2].options.signal.aborted, false);
+    const stream = startStream(h);
+    stream.enqueue(Buffer.from('--camframe\r\nContent-Length: 99999999\r\n\r\n'));
+    await settleAsync();
+    assert.equal(h.fetches[2].options.signal.aborted, true);
+    onlyRetry(h, 1000);
+    h.context.toggleCam(false);
+    h.clock.advance(20000);
+    assert.equal(h.fetches.length, 3);
+});
+
 test('V2 HTTP keeps one MJPEG stream across profile changes and reconnects after a drop', async () => {
     const h = createHarness();
     await readProfile(h);
@@ -281,13 +387,102 @@ test('V2 HTTP keeps one MJPEG stream across profile changes and reconnects after
     assertStreamRemoved(h);
 });
 
-test('HTTP fallback stays in the same tab when switching to HTTPS', () => {
+test('camera-only mode never starts audio or redirects when talk is disabled', () => {
+    assert.match(html, /id='talk' disabled/);
+    for (const secure of [false, true]) {
+        const h = createHarness({ secure });
+        assert.equal(h.context.audioEnabled, false);
+        h.elements.get('talk').onclick();
+        assert.equal(h.location.href, '/cam');
+        assert.equal(h.context.talkOn, false);
+        assert.equal(h.sockets[0].sent.length, 0);
+        assert.match(h.elements.get('tip').textContent, /声传已关闭/);
+    }
+});
+
+// Exercise the dormant microphone implementation separately from the shipped camera-only UI.
+function intercomHarness(board) {
+    const h = createHarness({ secure: true, board });
+    h.context.audioEnabled = true;
+    return h;
+}
+
+test('V2 joy requires a fresh pong, stamps repeats and releases immediately on backlog', () => {
     const h = createHarness();
-    h.elements.get('talk').onclick();
-    assert.deepEqual(h.opened, []);
-    assert.equal(h.location.href, 'https://robot.test/cam');
-    assert.equal(h.context.talkOn, false);
-    assert.equal(h.sockets[0].sent.length, 0);
+    const sock = h.sockets[0];
+    const press = () => h.elements.get('joy').dispatch('mousedown', { clientX: 120, clientY: 32 });
+    const joy = () => sock.sent.map(JSON.parse).filter(m => m.t === 'joy');
+    sock.onopen();
+    press();
+    assert.equal(h.context.drag, false);
+    assert.deepEqual(joy().at(-1), { t:'joy', s:0, th:0 });
+    sock.onmessage({ data:'{"t":"pong","ms":4294967295}' });
+    press();
+    h.clock.advance(200);
+    assert.deepEqual(joy().slice(-2), [1, 2].map(seq => ({ t:'joy', s:0, th:100, seq, stamp:4294967295 })));
+    sock.bufferedAmount = 1;
+    h.clock.advance(200);
+    assert.equal(h.context.drag, false);
+    assert.deepEqual(joy().at(-1), { t:'joy', s:0, th:0 });
+    sock.bufferedAmount = 0;
+    h.clock.advance(800);
+    press();
+    assert.equal(h.context.drag, false);
+    assert.equal(joy().filter(m => m.th).length, 2);
+});
+
+test('V2 heartbeat timeout, late callbacks and old drag cannot affect the replacement socket', () => {
+    const h = createHarness({ secure:true });
+    const old = h.sockets[0];
+    old.onopen();
+    old.onmessage({ data:'{"t":"pong","ms":100}' });
+    h.elements.get('joy').dispatch('mousedown', { clientX:120, clientY:32 });
+    h.context.document.dispatch('mousemove', { clientX:100, clientY:40 });
+    const { jTimer, keepAlive, heartbeat } = h.context;
+    assert.ok(jTimer && keepAlive && heartbeat);
+    h.clock.advance(3000);
+    old.onmessage({ data:'{"t":"pong","ms":-1}' });
+    old.onmessage({ data:'{"t":"hb"}' });
+    h.clock.advance(500);
+    assert.equal(old.readyState, 3);
+    assert.equal(h.context.ws, null);
+    old.onerror();
+    h.clock.advance(1000);
+    assert.equal(h.sockets.length, 2);
+    const next = h.sockets[1];
+    next.onopen();
+    old.onmessage({ data:'{"t":"pong","ms":222}' });
+    assert.equal(h.context.driveStamp, null);
+    next.onmessage({ data:'{"t":"pong","ms":333}' });
+    h.elements.get('joy').dispatch('mousedown', { clientX:120, clientY:32 });
+    const before = [...next.sent];
+    for (const timer of [jTimer, keepAlive, heartbeat]) h.clock.fireLate(timer);
+    old.onopen(); old.onclose(); old.onerror();
+    assert.deepEqual(next.sent, before);
+    assert.equal(h.context.ws, next);
+    h.context.document.dispatch('mouseup');
+    assert.deepEqual(JSON.parse(next.sent.at(-1)), { t:'joy', s:0, th:0 });
+});
+
+test('V2 hidden page stops and cancels retries, foreground requires a new gesture', () => {
+    const h = createHarness();
+    const doc = h.context.document;
+    const sock = h.sockets[0];
+    sock.onopen();
+    sock.onmessage({ data:'{"t":"pong","ms":100}' });
+    h.elements.get('joy').dispatch('mousedown', { clientX:120, clientY:32 });
+    doc.hidden = true;
+    doc.dispatch('visibilitychange');
+    assert.equal(JSON.parse(sock.sent.at(-1)).t, 'stop');
+    assert.equal(h.context.drag, false);
+    h.clock.advance(5000);
+    assert.equal(h.sockets.length, 1);
+    doc.hidden = false;
+    doc.dispatch('visibilitychange');
+    h.sockets[1].onopen();
+    h.sockets[1].onmessage({ data:'{"t":"pong","ms":5000}' });
+    h.clock.advance(600);
+    assert.equal(h.sockets[1].sent.map(JSON.parse).some(m => m.t === 'joy'), false);
 });
 
 test('HTTPS shows camera and controls with same-origin frames and WSS', () => {
@@ -298,10 +493,13 @@ test('HTTPS shows camera and controls with same-origin frames and WSS', () => {
     assert.equal(h.context.camOn, true);
     assert.equal(h.selectors.size, 0);
     h.sockets[0].onopen();
-    assert.equal(JSON.parse(h.sockets[0].sent[0]).t, 'control_enter');
+    assert.deepEqual(h.sockets[0].sent.map(JSON.parse).map(m => m.t), ['ping', 'control_enter']);
     h.context.talkOn = true;
-    h.clock.advance(10000);
-    assert.equal(JSON.parse(h.sockets[0].sent.at(-1)).t, 'ping');
+    for (let i = 0; i < 20; i++) {
+        h.clock.advance(500);
+        assert.deepEqual(JSON.parse(h.sockets[0].sent.at(-1)), { t: 'ping', drive: 1 });
+        h.sockets[0].onmessage({ data: JSON.stringify({ t: 'pong', ms: i * 500 }) });
+    }
     h.sockets[0].onmessage({ data: JSON.stringify({ t: 'state', ctrl: false }) });
     assert.equal(h.context.talkOn, false);
     h.elements.get('exit').onclick();
@@ -310,7 +508,7 @@ test('HTTPS shows camera and controls with same-origin frames and WSS', () => {
 });
 
 test('HTTPS microphone sends 16k PCM and drops audio during network backlog', async () => {
-    const h = createHarness({ secure: true });
+    const h = intercomHarness();
     let stopped = 0;
     const processor = { connect() {}, disconnect() {} };
     const ac = {
@@ -698,7 +896,7 @@ test('HTTPS restored video clears reconnect notice while intercom remains on', (
 });
 
 test('talk button requests permission on click and toggles off', async () => {
-    const h = createHarness({ secure: true });
+    const h = intercomHarness();
     let requested = 0;
     let stopped = 0;
     h.context.actx = {
@@ -724,7 +922,7 @@ test('talk button requests permission on click and toggles off', async () => {
 });
 
 test('permission denial returns talk toggle to off', async () => {
-    const h = createHarness({ secure: true });
+    const h = intercomHarness();
     h.context.actx = { state: 'running' };
     h.context.navigator.mediaDevices = { getUserMedia: async () => {
         throw { name: 'NotAllowedError' };
@@ -736,7 +934,7 @@ test('permission denial returns talk toggle to off', async () => {
 });
 
 test('late permission result cannot attach an older microphone request', async () => {
-    const h = createHarness({ secure: true });
+    const h = intercomHarness();
     const resolveRequests = [];
     let staleStopped = 0;
     h.context.actx = { state: 'running' };
@@ -754,7 +952,7 @@ test('late permission result cannot attach an older microphone request', async (
 test('Zhengchen hides driving controls and never enters motor control on connect or reconnect', () => {
     const board = 'CONFIG_BOARD_TYPE_ZHENGCHEN_TOY';
     const zhengchen = extractPage(fs.readFileSync(sourcePath, 'utf8'), board);
-    assert.ok(zhengchen.includes('var secureIntercom=true;'));
+    assert.ok(zhengchen.includes('var secureIntercom=false;'));
     assert.ok(zhengchen.includes("<div class='drive-row' hidden>"));
     const h = createHarness({ secure: true, board });
     assert.equal(h.context.driveEnabled, false);
@@ -774,7 +972,7 @@ test('Zhengchen hides driving controls and never enters motor control on connect
 
 for (const action of ['exit', 'beforeunload', 'pagehide']) {
     test(`Zhengchen ${action} keeps intercom independent of control state and cleans up without motor commands`, async () => {
-        const h = createHarness({ secure: true, board: 'CONFIG_BOARD_TYPE_ZHENGCHEN_TOY' });
+        const h = intercomHarness('CONFIG_BOARD_TYPE_ZHENGCHEN_TOY');
         let stopped = 0;
         const processor = { connect() {}, disconnect() {} };
         h.context.actx = {
@@ -831,7 +1029,7 @@ test('PAGE JavaScript parses, initializes one stream, and retains public handler
     assert.equal(typeof harness.image.onerror, 'function');
     assert.equal(typeof harness.image.onload, 'function');
     assert.equal(typeof harness.elements.get('exit').onclick, 'function');
-    assert.equal(cameraTimeouts(harness).length, 0);
+    onlyRetry(harness, 8000);
 });
 
 test('errors schedule one timer with 1s/2s/4s backoff capped at 5s', () => {
@@ -847,11 +1045,11 @@ test('errors schedule one timer with 1s/2s/4s backoff capped at 5s', () => {
         assert.equal(harness.requests.length, before, 'Reconnect must wait for its deadline');
         harness.clock.advance(1);
         assert.equal(harness.requests.length, before + 1, 'Reconnect must start one stream request');
-        assert.equal(cameraTimeouts(harness).length, 0, 'A fired retry must no longer be pending');
+        onlyRetry(harness, 8000);
     }
 });
 
-test('onload cancels a pending reconnect and resets backoff to 1s', () => {
+test('only a new successful stream resets backoff to 1s', () => {
     const harness = createHarness();
     for (const delay of [1000, 2000]) {
         harness.image.onerror();
@@ -861,7 +1059,9 @@ test('onload cancels a pending reconnect and resets backoff to 1s', () => {
     harness.image.onerror();
     const timer = onlyRetry(harness, 4000);
     harness.image.onload();
-    assert.equal(harness.clock.has(timer.id), false);
+    assert.equal(harness.clock.has(timer.id), true, 'Late load cannot revive a failed stream');
+    harness.clock.advance(4000);
+    harness.image.onload();
     assert.equal(cameraTimeouts(harness).length, 0);
     const before = harness.requests.length;
     harness.clock.advance(10000);
@@ -906,7 +1106,7 @@ test('manual reopen starts a stream immediately without waiting for a timer', ()
     harness.context.toggleCam(true);
     assert.equal(harness.requests.length, before + 1);
     assert.ok(harness.image.getAttribute('src'));
-    assert.equal(cameraTimeouts(harness).length, 0);
+    onlyRetry(harness, 8000);
 });
 
 for (const action of ['exit', 'beforeunload', 'pagehide']) {
@@ -949,6 +1149,7 @@ test('onload invalidates a late retry without disturbing a newer retry', () => {
     const harness = createHarness();
     harness.image.onerror();
     const stale = onlyRetry(harness, 1000);
+    harness.clock.advance(1000);
     harness.image.onload();
     const before = harness.requests.length;
     harness.clock.fireLate(stale.id);
@@ -973,7 +1174,7 @@ test('closing then reopening invalidates a retry from the previous stream', () =
     const before = harness.requests.length;
     harness.clock.fireLate(stale.id);
     assert.equal(harness.requests.length, before, 'An old callback must not restart the manually reopened stream');
-    assert.equal(cameraTimeouts(harness).length, 0);
+    onlyRetry(harness, 8000);
 
     harness.image.onerror();
     const current = onlyRetry(harness, 1000);
@@ -998,6 +1199,7 @@ test('exit and pagehide block queued WebSocket reconnects and late socket events
         const first = harness.sockets[0];
         first.onopen({});
         assert.equal(enterCount(harness), 1);
+        harness.image.onload();
         first.close();
         const queued = onlyRetry(harness, 1000);
         leave(harness);

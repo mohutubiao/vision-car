@@ -12,7 +12,12 @@ Es8388AudioCodec::Es8388AudioCodec(void* i2c_master_handle, i2c_port_t i2c_port,
     input_channels_ = input_reference_ ? 2 : 1; // 输入通道数
     input_sample_rate_ = input_sample_rate;
     output_sample_rate_ = output_sample_rate;
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+    // One extra ES8388 PGA step for the mono mic shared by wake and speech.
+    input_gain_ = 27;
+#else
     input_gain_ = 24;
+#endif
 
     pa_pin_ = pa_pin;
     CreateDuplexChannels(mclk, bclk, ws, dout, din);
@@ -181,6 +186,15 @@ void Es8388AudioCodec::EnableInput(bool enable) {
             ctrl_if_->write_reg(ctrl_if_, 0x09, 1, &gain, 1);
         }else{
             ESP_ERROR_CHECK(esp_codec_dev_set_in_gain(input_dev_, input_gain_));
+#if CONFIG_BOARD_TYPE_S3_ROBOT_V2
+            // The codec API caches the request even if the PGA write fails.
+            uint8_t pga = 0;
+            if (ctrl_if_->read_reg(ctrl_if_, 0x09, 1, &pga, 1) == ESP_CODEC_DEV_OK) {
+                ESP_LOGI(TAG, "Mic PGA left: %d dB (requested %.0f dB)", (pga >> 4) * 3, input_gain_);
+            } else {
+                ESP_LOGW(TAG, "Mic PGA readback failed");
+            }
+#endif
         }
     } else {
         ESP_ERROR_CHECK(esp_codec_dev_close(input_dev_));

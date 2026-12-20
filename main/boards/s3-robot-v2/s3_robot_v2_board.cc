@@ -78,9 +78,9 @@ static constexpr gpio_num_t kMotorPins[] = {
 RTC_DATA_ATTR static bool battery_recovery_latched = false;
 // Confirmed GY530/VL53L0X shares OLED I2C1 (SDA47/SCL48), powered at 3.3 V.
 static constexpr bool kStartDistanceGuard = true;
-// GPIO11 belongs to the left motor; no RGB data pin is connected.
-static constexpr bool kEnableManualRgbLamp = false;
-static_assert(MANUAL_RGB_LAMP_GPIO == GPIO_NUM_NC, "RGB must not claim a motor pin");
+static_assert(MANUAL_RGB_LAMP_GPIO == GPIO_NUM_39 && MANUAL_RGB_LAMP_GPIO != MOTOR_LF_GPIO &&
+              MANUAL_RGB_LAMP_GPIO != MOTOR_LB_GPIO && MANUAL_RGB_LAMP_GPIO != MOTOR_RF_GPIO &&
+              MANUAL_RGB_LAMP_GPIO != MOTOR_RB_GPIO, "RGB must not claim a motor pin");
 static_assert(DISPLAY_SDA_PIN != DISPLAY_SCL_PIN, "OLED pins must be distinct");
 static_assert(DISPLAY_SDA_PIN != MOTOR_LF_GPIO && DISPLAY_SDA_PIN != MOTOR_LB_GPIO &&
                   DISPLAY_SDA_PIN != MOTOR_RF_GPIO && DISPLAY_SDA_PIN != MOTOR_RB_GPIO &&
@@ -270,7 +270,11 @@ bool PrepareAndStartGreenFollow(uint32_t duration_ms, bool observe_only,
 
 class ManualRgbLamp {
 public:
+    enum Mode { Steady, Breathe, Rainbow, Candle, Rhythm };
+    static constexpr const char* modes[] = {"steady", "breathe", "rainbow", "candle", "rhythm"};
     struct Command {
+        Mode mode = Steady;
+        int speed = 50;
         bool on = false;
         int red = 255;
         int green = 255;
@@ -283,6 +287,9 @@ public:
         Command desired;
         bool available = false;
         bool pending = false;
+        bool low = false;
+        bool asleep = false;
+        int level = 0;
         const char* error = "light not initialized";
     };
 
@@ -293,11 +300,6 @@ public:
 
     // Called once after motor setup, before web/MCP commands can arrive.
     void Initialize() {
-        if (!kEnableManualRgbLamp) {
-            state_.error = "RGB disabled: GPIO11 is the left motor input; RGB data pin is NC";
-            ESP_LOGW(TAG, "RGB disabled: GPIO11 belongs to motor LF; data pin=NC, no GPIO access");
-            return;
-        }
         mutex_ = xSemaphoreCreateMutex();
         if (!mutex_) {
             FailInitialize("light mutex allocation failed", ESP_ERR_NO_MEM);
@@ -309,7 +311,7 @@ public:
             return;
         }
 
-        // Provisional RGB WS2812/GRB defaults; the actual pixel order is not hardware-tested.
+        // GPIO39: one hardware-verified WS2812 in GRB order.
         led_strip_config_t strip_config = {};
         strip_config.strip_gpio_num = MANUAL_RGB_LAMP_GPIO;
         strip_config.max_leds = 1;
@@ -317,7 +319,7 @@ public:
         strip_config.color_component_format = LED_STRIP_COLOR_COMPONENT_FMT_GRB;
         led_strip_rmt_config_t rmt_config = {};
         rmt_config.clk_src = RMT_CLK_SRC_DEFAULT;
-        rmt_config.resolution_hz = 10 * 1000 * 1000;
+        rmt_config.resolution_hz = 20 * 1000 * 1000;
         esp_err_t err = led_strip_new_rmt_device(&strip_config, &rmt_config, &strip_);
         if (err != ESP_OK) {
             FailInitialize("light RMT initialization failed", err);
@@ -332,7 +334,7 @@ public:
         state_.pending = true;
         state_.error = "";
         // The initial off frame also belongs to the worker: refresh can wait indefinitely.
-        if (xTaskCreate(WorkerEntry, "manual_light", 2048, this, tskIDLE_PRIORITY + 1, nullptr) !=
+        if (xTaskCreate(WorkerEntry, "manual_light", 3072, this, tskIDLE_PRIORITY + 1, nullptr) !=
             pdPASS) {
             FailInitialize("light worker allocation failed", ESP_ERR_NO_MEM);
             return;
@@ -341,20 +343,36 @@ public:
                  MANUAL_RGB_LAMP_GPIO);
     }
 
-    bool Set(bool on, int red, int green, int blue, int brightness, State* accepted = nullptr) {
-        if (!kEnableManualRgbLamp)
+    bool Set(bool on, int red, int green, int blue, int brightness, State* accepted = nullptr,
+             const char* mode = nullptr, int speed = -1) {
+        int index = 0;
+        if (mode) {
+            while (index <= Rhythm && strcmp(mode, modes[index]) != 0)
+                ++index;
+            if (index > Rhythm)
+                return false;
+        }
+        if (speed < -1 || speed > 100)
             return false;
         if (red < -1 || red > 255 || green < -1 || green > 255 || blue < -1 || blue > 255 ||
             brightness < -1 || brightness > 100 || !mutex_) {
             return false;
         }
         xSemaphoreTake(mutex_, portMAX_DELAY);
-        if (!state_.available) {
+        if (!state_.available || (on && state_.low)) {
             xSemaphoreGive(mutex_);
             return false;
         }
         Command next = state_.desired;
         next.on = on;
+        if (mode)
+            next.mode = static_cast<Mode>(index);
+        if (speed >= 0)
+            next.speed = speed;
+        if (on) {
+            state_.asleep = false;
+            last_command_ms_.store(esp_timer_get_time() / 1000);
+        }
         if (red != -1)
             next.red = red;
         if (green != -1)
@@ -374,6 +392,48 @@ public:
         return true;
     }
 
+    void Playback(const std::vector<int16_t>& pcm) {
+        if (!listening_.load(std::memory_order_relaxed) || pcm.empty())
+            return;
+        unsigned sum = 0, count = 0;
+        for (size_t i = 0; i < pcm.size(); i += (pcm.size() + 127) / 128) {
+            sum += std::abs(int(pcm[i]));
+            ++count;
+        }
+        unsigned mean = sum / count;
+        pcm_level_.store(mean <= 32 ? 0 : 255 * (mean - 32) / (mean + 960));
+    }
+
+    bool RecentlyUsed(int64_t now_ms) const {
+        return uint32_t(now_ms) - last_command_ms_.load() < 180000;
+    }
+
+    void Suspend(bool battery, bool active) {
+        if (!mutex_)
+            return;
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        bool& flag = battery ? state_.low : state_.asleep;
+        if (flag != active) {
+            flag = active;
+            if (active) {
+                state_.desired.on = false;
+                ++state_.desired.generation;
+                state_.pending = true;
+                xQueueOverwrite(queue_, &state_.desired);
+            }
+        }
+        xSemaphoreGive(mutex_);
+    }
+
+    bool Dark() {
+        if (!mutex_)
+            return true;
+        xSemaphoreTake(mutex_, portMAX_DELAY);
+        bool dark = !state_.pending && !state_.desired.on && !state_.error[0];
+        xSemaphoreGive(mutex_);
+        return dark;
+    }
+
     cJSON* GetState() {
         State snapshot;
         if (mutex_) {
@@ -391,7 +451,13 @@ public:
         cJSON* json = cJSON_CreateObject();
         if (!json)
             return nullptr;
-        if (!cJSON_AddBoolToObject(json, "available", state.available) ||
+        if (!cJSON_AddItemToObject(json, "modes", cJSON_CreateStringArray(modes, 5)) ||
+            !cJSON_AddStringToObject(json, "mode", modes[state.desired.mode]) ||
+            !cJSON_AddNumberToObject(json, "speed", state.desired.speed) ||
+            !cJSON_AddNumberToObject(json, "level", state.level) ||
+            !cJSON_AddBoolToObject(json, "low", state.low) ||
+            !cJSON_AddBoolToObject(json, "asleep", state.asleep) ||
+            !cJSON_AddBoolToObject(json, "available", state.available) ||
             !cJSON_AddBoolToObject(json, "on", state.desired.on) ||
             !cJSON_AddNumberToObject(json, "red", state.desired.red) ||
             !cJSON_AddNumberToObject(json, "green", state.desired.green) ||
@@ -410,7 +476,9 @@ private:
     QueueHandle_t queue_ = nullptr;
     led_strip_handle_t strip_ = nullptr;
     State state_;
-    uint64_t applied_generation_ = 0;
+    std::atomic<bool> listening_{false};
+    std::atomic<unsigned> pcm_level_{0};
+    std::atomic<uint32_t> last_command_ms_{0};
 
     void FailInitialize(const char* reason, esp_err_t err) {
         ESP_LOGW(TAG, "manual RGB light unavailable: %s (%s)", reason, esp_err_to_name(err));
@@ -437,33 +505,95 @@ private:
 
     void WorkerLoop() {
         Command command;
+        TickType_t wait = portMAX_DELAY;
+        int phase = 0, level = 0, target = 0, hold = 0;
+        int last = -1;
         for (;;) {
-            if (xQueueReceive(queue_, &command, portMAX_DELAY) != pdPASS)
-                continue;
-            const int scale = command.on ? command.brightness : 0;
-            esp_err_t err =
-                led_strip_set_pixel(strip_, 0, command.red * scale / 100,
-                                    command.green * scale / 100, command.blue * scale / 100);
-            if (err == ESP_OK)
-                err = led_strip_refresh(strip_);
-
-            // Never hold the state mutex across the RMT wait.
+            Command next;
+            if (xQueueReceive(queue_, &next, wait) == pdPASS) {
+                if (!command.on || command.mode != next.mode || !next.on) {
+                    phase = level = target = hold = 0;
+                    pcm_level_.store(0);
+                }
+                command = next;
+                listening_.store(command.on && command.mode == Rhythm && command.brightness > 0);
+            }
+            bool animate = command.on && command.brightness && command.mode != Steady;
+            wait = animate ? pdMS_TO_TICKS(40) : portMAX_DELAY;
+            int r = command.red, g = command.green, b = command.blue;
+            if (!command.on || !command.brightness) {
+                level = 0;
+            } else if (command.mode == Rhythm) {
+                int sample = pcm_level_.exchange(0);
+                if (sample > 0) {
+                    target = sample;
+                    hold = 2;
+                } else if (--hold <= 0) {
+                    target = hold = 0;
+                }
+                level = target >= level ? target
+                                        : level - 1 - (level - target) * (20 + command.speed) / 256;
+            } else if (command.mode == Candle) {
+                if (--hold <= 0) {
+                    target = 115 + esp_random() % 141;
+                    hold = 1 + (100 - command.speed) / 20;
+                }
+                level += (target - level) / 2;
+                g = g * (55 + level / 4) / 255;
+                b /= 16;
+            } else if (command.mode == Rainbow) {
+                int x = phase % 256;
+                const int wheel[] = {255, 255 - x, 0, 0, x, 255};
+                int sector = phase / 256;
+                r = wheel[sector];
+                g = wheel[(sector + 4) % 6];
+                b = wheel[(sector + 2) % 6];
+                level = 255;
+            } else if (command.mode == Breathe) {
+                level = int(127.5f - 127.5f * cosf(phase * (6.2831853f / 1536)));
+            } else {
+                level = 255;
+            }
+            phase = (phase + 5 + command.speed / 3) % 1536;
+            const int scale = level * command.brightness;
+            r = r * scale / 25500;
+            g = g * scale / 25500;
+            b = b * scale / 25500;
+            int pixel = (r << 16) | (g << 8) | b;
+            esp_err_t err = ESP_OK;
+            if (pixel != last) {
+                err = led_strip_set_pixel(strip_, 0, r, g, b);
+                if (err == ESP_OK)
+                    err = led_strip_refresh(strip_);
+                last = err == ESP_OK ? pixel : -1;
+                if (err != ESP_OK)
+                    wait = pdMS_TO_TICKS(500);
+            }
             xSemaphoreTake(mutex_, portMAX_DELAY);
-            state_.error = err == ESP_OK ? "" : esp_err_to_name(err);
-            if (err == ESP_OK) {
-                applied_generation_ = command.generation;
-                state_.pending = state_.desired.generation != applied_generation_;
-            } else if (state_.desired.generation == command.generation) {
-                // A failed latest attempt is complete, not still waiting to run.
+            if (state_.desired.generation == command.generation) {
+                state_.error = err == ESP_OK ? "" : esp_err_to_name(err);
+                state_.level = err == ESP_OK ? scale / 255 : 0;
                 state_.pending = false;
             }
             xSemaphoreGive(mutex_);
-            if (err != ESP_OK) {
-                ESP_LOGW(TAG, "manual RGB light update failed: %s", esp_err_to_name(err));
-            }
         }
     }
 };
+
+class RobotPlaybackCodec final : public Es8388AudioCodec {
+public:
+    using Es8388AudioCodec::Es8388AudioCodec;
+    void OutputData(std::vector<int16_t>& pcm) override {
+        if (output_enabled() && output_volume() > 0)
+            ManualRgbLamp::Instance().Playback(pcm);
+        Es8388AudioCodec::OutputData(pcm);
+    }
+};
+
+extern "C" bool SetBoardLightAnimation(bool on, int red, int green, int blue, int brightness,
+                                       const char* mode, int speed) {
+    return ManualRgbLamp::Instance().Set(on, red, green, blue, brightness, nullptr, mode, speed);
+}
 
 extern "C" cJSON* GetBoardLightState() { return ManualRgbLamp::Instance().GetState(); }
 
@@ -654,6 +784,22 @@ private:
 //  GPIO 见 config.h：LF=11 LB=41 RF=40 RB=46
 // ───────────────────────────────────────────────────────────────────
 
+static std::atomic<int> decoration_speed{30};
+
+extern "C" int GetDecorationSpeedPct() { return decoration_speed.load(); }
+
+extern "C" bool SetDecorationSpeedPct(int pct) {
+    if (pct < 30 || pct > 55 || pct % 5 != 0) return false;
+    if (pct == decoration_speed.load()) return true;
+    {
+        Settings settings("motor", true);
+        settings.SetInt("decor_speed", pct);
+    }
+    if (Settings("motor", false).GetInt("decor_speed", -1) != pct) return false;
+    decoration_speed.store(pct);
+    return true;
+}
+
 // 只有主循环推进装饰状态；持久 one-shot timer 只投递一个合并后的回调。
 class SpeechMotion {
 public:
@@ -809,7 +955,7 @@ private:
             steer = (esp_random() & 1) ? magnitude : -magnitude;
             duration_ms = 140 + esp_random() % 61;
         }
-        owner_ = motor_->TryDrive(steer, generation);
+        owner_ = motor_->TryDrive(steer, generation, GetDecorationSpeedPct());
         if (owner_) {
             paired_steer_ = steer;
             paired_ms_ = duration_ms;
@@ -873,6 +1019,11 @@ private:
     }
 
     void StartManifestCheck() {
+#ifdef V2_LAMP_LOCAL_TEST
+        manifest_finished_ = true;
+        ESP_LOGI(TAG, "Local lamp test: COS disabled");
+        return;
+#endif
         bool latched = manifest_started_.exchange(true);
         ESP_LOGI(TAG, "COS connected latch=%d", latched);
         if (latched) return;
@@ -968,7 +1119,9 @@ private:
                          manifest_finished_ && !release_pending_ && !staging_release_,
                          WifiManager::GetInstance().IsConnected());
         if (car_oled_ready_) {
-            const bool save = idle && now_ms - idle_since_ms_ >= 180000;
+            const bool save = idle && now_ms - idle_since_ms_ >= 180000 &&
+                              !ManualRgbLamp::Instance().RecentlyUsed(now_ms);
+            ManualRgbLamp::Instance().Suspend(false, save);
             if (!static_cast<CarOledDisplay*>(display_)->SetIdlePowerSave(save)) {
                 // Critical UI or a failed panel transition must get a fresh idle interval.
                 idle_since_ms_ = -1;
@@ -1325,6 +1478,7 @@ private:
              sample.battery_mv >= kBatteryStartMv)) {
             ESP_LOGI(TAG, "low-power shutdown cancelled by power recheck");
             motor_->SetPowerInhibited(false);
+            ManualRgbLamp::Instance().Suspend(true, false);
             battery_shutdown_pending_.store(false);
             battery_shutdown_queued_.store(false);
             return;
@@ -1333,6 +1487,11 @@ private:
         ExploreRunner::Instance().Stop();
         SpeechMotion::Instance().Abort();
         motor_->SetPowerInhibited(true);
+        // Retry on the next battery tick instead of waiting for RMT in the main loop.
+        if (!ManualRgbLamp::Instance().Dark()) {
+            battery_shutdown_queued_.store(false);
+            return;
+        }
         const esp_err_t err = esp_sleep_enable_timer_wakeup(5ULL * 1000 * 1000);
         if (err != ESP_OK || !HoldMotorPads()) {
             ESP_LOGE(TAG, "low-power shutdown unavailable: timer=%s", esp_err_to_name(err));
@@ -1369,6 +1528,7 @@ private:
         low_battery_count_ = bat_mv <= kBatteryShutdownMv ? low_battery_count_ + 1 : 0;
         if (low_battery_count_ > 3) low_battery_count_ = 3;
         if (low_battery_count_ >= 3 && !battery_shutdown_pending_.exchange(true)) {
+            ManualRgbLamp::Instance().Suspend(true, true);
             // Revoke autonomous motion before inhibiting power; never resume this lease after recovery.
             StopBoardGreenFollow();
             motor_->SetPowerInhibited(true);
@@ -1612,14 +1772,14 @@ public:
                  reset == ESP_RST_BROWNOUT ? " (brownout; battery recovery gate latched)" : "");
         if (reset == ESP_RST_BROWNOUT) battery_recovery_latched = true;
         InitializeBatteryAdc();
+        ManualRgbLamp::Instance().Initialize();
         WaitForBatteryAdmission();
         RestoreMotorConfig(motor_);   // 恢复 NVS 里的接线修正/速度上限
         ESP_LOGI(TAG, "V2_PINMAP_4748_MOTOR_1141: OLED SDA=%d SCL=%d addr=0x3C; "
-                      "motor LF=%d LB=%d RF=%d RB=%d; RGB=%d (NC)",
+                      "motor LF=%d LB=%d RF=%d RB=%d; RGB=%d (GRB)",
                  (int)DISPLAY_SDA_PIN, (int)DISPLAY_SCL_PIN, (int)MOTOR_LF_GPIO,
                  (int)MOTOR_LB_GPIO, (int)MOTOR_RF_GPIO, (int)MOTOR_RB_GPIO,
                  (int)MANUAL_RGB_LAMP_GPIO);
-        ManualRgbLamp::Instance().Initialize();
         InitializeI2c();
         InitializeOledDisplay();
         if (kStartDistanceGuard) {
@@ -2140,7 +2300,7 @@ public:
     }
 
     virtual AudioCodec* GetAudioCodec() override {
-        static Es8388AudioCodec audio_codec(codec_i2c_bus_, AUDIO_CODEC_I2C_PORT,
+        static RobotPlaybackCodec audio_codec(codec_i2c_bus_, AUDIO_CODEC_I2C_PORT,
             AUDIO_INPUT_SAMPLE_RATE, AUDIO_OUTPUT_SAMPLE_RATE,
             AUDIO_I2S_GPIO_MCLK, AUDIO_I2S_GPIO_BCLK, AUDIO_I2S_GPIO_WS,
             AUDIO_I2S_GPIO_DOUT, AUDIO_I2S_GPIO_DIN,
@@ -2434,6 +2594,8 @@ static void RestoreMotorConfig(Motor2WD* motor) {
     motor->SetInvertLeft(c.invert_left);
     motor->SetInvertRight(c.invert_right);
     Motor2WD::SetSpeedLimitPct(c.default_speed_percent);
+    const int pct = Settings("motor", false).GetInt("decor_speed", 30);
+    decoration_speed.store(pct >= 30 && pct <= 55 && pct % 5 == 0 ? pct : 30);
     if (c.swap_lr || c.invert_left || c.invert_right || c.default_speed_percent != 100) {
         ESP_LOGI(TAG, "motor config restored: swap=%d invL=%d invR=%d speed=%d",
                  (int)c.swap_lr, (int)c.invert_left, (int)c.invert_right, c.default_speed_percent);

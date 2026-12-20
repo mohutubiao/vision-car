@@ -205,6 +205,10 @@ private:
     };
     std::vector<WsClient> ws_clients_;
     uint64_t ws_client_generation_ = 0;
+    // Serialized with motor dispatch and session teardown by ws_lifecycle_mutex_.
+    uint64_t drive_generation_ = 0;
+    bool AcceptWsDrive(httpd_req_t* req, bool moving, const char* command);
+    void StopWsDrive(uint64_t generation);
     SemaphoreHandle_t ws_clients_mutex_ = nullptr;
 
     struct SecureWsJob {
@@ -244,6 +248,9 @@ private:
     struct WsSessionContext {
         WebServer* server;
         WsClient client;
+        bool stamped_drive = false;
+        uint32_t last_action_seq = 0;
+        uint32_t last_action_stamp = 0;
     };
     bool AddWsClient(httpd_req_t* req);
     static void FreeWsSessionContext(void* ctx);

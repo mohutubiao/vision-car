@@ -729,7 +729,7 @@ public:
     }
 
     // 仅供自动装饰：零油门、低舵量，拒绝覆盖任何在途显式命令。
-    uint32_t TryDrive(int steer, uint32_t expected_generation) {
+    uint32_t TryDrive(int steer, uint32_t expected_generation, int min_duty) {
         std::unique_lock<std::recursive_mutex> lock(command_mutex_, std::try_to_lock);
         if (!lock.owns_lock() || !pwm_initialized_ || CommandGeneration() != expected_generation ||
             sequence_commands_pending_ != 0 || SequenceRunning() || IsMoving() || follow_owner_ != 0) {
@@ -741,7 +741,7 @@ public:
             steer = 55;
         if (steer > -30 && steer < 30)
             return 0;
-        DriveImpl(steer, 0);
+        DriveImpl(steer, 0, min_duty);
         if (stopped_) return 0;
         constexpr int kBoostDuty = 44;
         decoration_boost_duty_ = kBoostDuty * GetSpeedLimitPct() / 100;
@@ -905,7 +905,7 @@ public:
     }
 
 private:
-    void DriveImpl(int steer, int throttle) {
+    void DriveImpl(int steer, int throttle, int decoration_min_duty = 0) {
         if (!pwm_initialized_) InitPWM();
 
         // 外部新指令 → 中断正在跑的序列（序列任务自己调时不中断，否则自我打断）
@@ -947,6 +947,11 @@ private:
         //     （外侧满速内侧 1/4 → 明显弧线，而不是旧版 20/100 之类被打平）
         //   - 满舵 (t=0,s=±100) → 双轮 ±100 反向 → 原地转
         int s = Expo(steer);
+        // 30 档保留原曲线；只提高轻摆的轮速下限，仍由 ApplyTarget 全局限速。
+        if (decoration_min_duty > 30 && decoration_min_duty <= 55 && throttle == 0 &&
+            s != 0 && abs(s) < decoration_min_duty) {
+            s = s < 0 ? -decoration_min_duty : decoration_min_duty;
+        }
         int v_l = throttle + s;
         int v_r = throttle - s;
         int m = (v_l < 0 ? -v_l : v_l);

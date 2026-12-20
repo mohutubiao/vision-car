@@ -36,7 +36,7 @@
 // ─────────────────────────────────────────────────
 //  屏幕：SSD1306 0.96 寸 128x64，I2C 地址 0x3C
 //  2026-12-02：SDA47/SCL48 已通过独立固件扫描和实际显示验证。
-//  GPIO39 留空，GPIO11/41 改作电机方向输入，不再用于屏幕。
+//  GPIO39 接单颗 WS2812，GPIO11/41 改作电机方向输入，不再用于屏幕。
 // ─────────────────────────────────────────────────
 #define DISPLAY_SDA_PIN GPIO_NUM_47
 #define DISPLAY_SCL_PIN GPIO_NUM_48
@@ -105,8 +105,8 @@
 #define BATTERY_ADC_GPIO GPIO_NUM_3    // 电量监测
 #define CHARGE_DETECT_GPIO GPIO_NUM_4  // 充电监测
 
-// RGB disabled: GPIO11 belongs exclusively to motor IN1.
-#define MANUAL_RGB_LAMP_GPIO GPIO_NUM_NC
+// WS2812 GRB: GPIO11 belongs exclusively to motor IN1.
+#define MANUAL_RGB_LAMP_GPIO GPIO_NUM_39
 
 // ─────────────────────────────────────────────────
 //  运动标定（⚠️ 无编码器，只能按实测估计）
